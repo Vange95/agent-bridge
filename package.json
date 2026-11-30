@@ -1,0 +1,13 @@
+{
+  "name": "shared-agent-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "start": "npm run start -w @shared-agent/web",
+    "test": "npm run test --workspaces --if-present"
+  }
+}

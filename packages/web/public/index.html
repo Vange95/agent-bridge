@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Agent Bridge</title>
+    <link rel="icon" type="image/jpeg" href="/logo.jpg" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img src="/logo.jpg" alt="Agent Bridge" class="brand-logo" />
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1>Agent Bridge</h1>
+            <span class="version-tag">v1.0</span>
+          </div>
+          <p class="subtitle">Antigravity ↔ Codex 跨 Agent 无缝接力控制台</p>
+        </div>
+      </div>
+
+      <nav class="nav-segment" aria-label="主导航">
+        <button id="btnViewProjects" class="nav-pill active">项目同步</button>
+        <button id="btnViewMcp" class="nav-pill">MCP 接入与同步</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <div id="bridgeStatusPills" class="status-pills"></div>
+        <button id="btnThemeToggle" class="icon-btn" title="切换深色 / 浅色主题" aria-label="切换主题">◐</button>
+        <button id="btnRefreshAll" class="btn btn-ghost">刷新扫描</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- Add Project Modal -->
+    <div id="addModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>添加本地项目</h3>
+          <button id="btnCloseModal" class="icon-btn" aria-label="关闭">✕</button>
+        </div>
+        <p class="muted" style="margin-bottom: 12px;">
+          输入本地项目文件夹的完整路径，Agent Bridge 将为其初始化共享记忆并保持原项目文件位置不变。
+        </p>
+        <input id="manualPathInput" type="text" placeholder="例如：/Users/vange/项目/my-app" />
+        <div class="modal-footer">
+          <button id="btnCancelModal" class="btn btn-ghost">取消</button>
+          <button id="btnAddManual" class="btn btn-primary">添加并开启同步</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Sync Scope Choice Modal -->
+    <div id="syncChoiceModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="syncChoiceTitle">选择同步范围</h3>
+          <button id="btnCloseSyncModal" class="icon-btn" aria-label="关闭">✕</button>
+        </div>
+        <p id="syncChoiceDesc" class="muted" style="margin-bottom: 14px;"></p>
+        <div class="choice-stack">
+          <button id="btnChoiceAll" class="choice-option">
+            <div>
+              <strong>同步全部未同步聊天框</strong>
+              <p class="muted">将所有聊天框以轻量待机方式同步到 Antigravity，打开后回复“开始同步”才拉取上下文，不浪费 Token。</p>
+            </div>
+          </button>
+          <button id="btnChoiceLatest" class="choice-option">
+            <div>
+              <strong>仅同步最新 1 个聊天框</strong>
+              <p class="muted">只把最近活跃的那 1 条对话同步到 Antigravity，其余可稍后展开勾选。</p>
+            </div>
+          </button>
+          <button id="btnChoiceProjectOnly" class="choice-option">
+            <div>
+              <strong>仅开启项目共享，暂不创建聊天框</strong>
+              <p class="muted">把项目注册到 Antigravity 并初始化共享记忆，稍后展开卡片自行勾选要同步的聊天框。</p>
+            </div>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Main Projects View -->
+    <main id="viewProjects" class="layout">
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <div class="search-wrap">
+            <span class="search-icon">⌕</span>
+            <input id="searchInput" type="search" placeholder="搜索项目或路径..." />
+            <kbd class="kbd-hint">⌘K</kbd>
+          </div>
+          <button id="btnOpenAddModal" class="btn btn-sm btn-subtle" title="手动添加本地目录">+ 添加</button>
+        </div>
+
+        <div class="filter-row">
+          <button class="chip active" data-filter="all">全部</button>
+          <button class="chip" data-filter="synced">已同步</button>
+          <button class="chip" data-filter="antigravity">Antigravity</button>
+          <button class="chip" data-filter="codex">Codex</button>
+        </div>
+
+        <div id="projectCount" class="list-meta">正在扫描本机项目...</div>
+        <div id="projectList" class="project-list"></div>
+      </aside>
+
+      <section id="detailPane" class="detail-pane">
+        <div class="empty-state">
+          <img src="/logo.jpg" alt="Agent Bridge" class="empty-logo" />
+          <h2>选择左侧项目开始接力</h2>
+          <p>Agent Bridge 已自动扫描你本机 Antigravity 与 Codex 的所有项目。点击任意项目查看对话、记忆并控制同步。</p>
+        </div>
+      </section>
+    </main>
+
+    <!-- MCP Integration & Diff View -->
+    <main id="viewMcp" class="mcp-view hidden">
+      <div class="mcp-container">
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>桥梁 MCP 接入状态</h2>
+              <p class="muted">先自动备份原配置至 <code>~/.shared-agent-workspace/backups/</code>，再无损合并写入，绝不覆盖已有配置。</p>
+            </div>
+          </div>
+          <div id="bridgeCards" class="bridge-grid"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>业务 MCP 差异与一键同步</h2>
+              <p class="muted">自动对比 Antigravity 与 Codex 各自已配置的其他业务 MCP，发现差异可一键同步到另一端。</p>
+            </div>
+          </div>
+          <div id="businessMcpTable"></div>
+        </section>
+      </div>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+*.log
+.shared-agent-dev/
+release/
+*.app/
+参考项目/
