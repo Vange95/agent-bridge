@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -7,21 +7,32 @@ import {
   BRIDGE_MCP_NAME,
   buildBridgeServerDef,
   buildSyncContextPacket,
+  cleanupBrokenGlobalSkill,
+  createCodexStandbyThread,
   ensureAntigravityProjectRegistered,
   formatConversationDigest,
   getConversationsForProject,
   getFullDiscoveryView,
   getGitStatus,
+  getGlobalSkillsStatus,
   getMcpIntegrationStatus,
+  linkProjectSkillToShared,
   parseConversationFile,
+  queueMessageToCodexThread,
   removeAntigravityMcpServer,
   removeCodexMcpServer,
+  scanProjectSkills,
   syncBusinessMcpServer,
+  syncGlobalSkill,
+  unlinkGlobalSkill,
   upsertAntigravityMcpServer,
   upsertCodexMcpServer,
   WorkspaceStore,
   writeHandoffSnapshot,
   type AgentKind,
+  type ConversationInfo,
+  type SkillSyncMode,
+  type SyncedProjectRecord,
   type SyncMode,
 } from '@shared-agent/core';
 
@@ -34,6 +45,220 @@ const PORT = Number(process.env.PORT || 3847);
 const HOST = process.env.HOST || '127.0.0.1';
 
 const store = new WorkspaceStore();
+
+const POLL_INTERVAL_MS = 30_000;
+const NEW_WINDOW_DEBOUNCE_MS = 15_000;
+
+interface ProjectPollerBaseline {
+  initialCodexIds: Set<string>;
+  initialAgyIds: Set<string>;
+}
+
+const pollerBaselines = new Map<string, ProjectPollerBaseline>();
+let pollerRunning = false;
+
+async function pushCodexSessionToAntigravity(
+  project: SyncedProjectRecord,
+  agyProjectId: string,
+  sess: ConversationInfo,
+  effectiveMode: SyncMode,
+): Promise<{ sourceSessionId: string; conversationId: string; title: string }> {
+  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  if (!lsAddr || !csrf) {
+    throw new Error('未检测到运行中的 Antigravity Conversations API 环境变量');
+  }
+
+  const title = `[Codex] ${sess.title.slice(0, 52)}`;
+  const promptText =
+    `[Agent Bridge 绑定] 项目「${project.name}」(${project.rootPath}) | Codex 会话：${sess.title} (session_id: ${sess.id}，默认粒度: ${effectiveMode})。\n` +
+    `请先不要调用任何工具，也不要读取任何文件，只用一句话礼貌询问我：“已关联 Codex 对话「${sess.title.slice(0, 36)}」，是否开始同步信息？回复「开始同步」后我将拉取上下文并继续工作。”\n` +
+    `等我后续回复“开始同步”或类似确认时，你再调用 MCP 工具 read_peer_conversations(project="${project.rootPath}", session_id="${sess.id}", mode="${effectiveMode}") 和 sync_context(project="${project.rootPath}") 正式拉取记录并继续。`;
+
+  const apiRes = await fetch(
+    `http://${lsAddr}/product.v1.ConversationService/CreateConversation`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': csrf,
+      },
+      body: JSON.stringify({
+        projectId: agyProjectId,
+        title,
+        model: 'flash_lite',
+        tags: ['agent-bridge'],
+        prompt: [{ text: promptText }],
+      }),
+    },
+  );
+
+  if (!apiRes.ok) {
+    const errText = await apiRes.text();
+    throw new Error(`Antigravity 创建对话失败 (${apiRes.status}): ${errText.slice(0, 200)}`);
+  }
+
+  const data = (await apiRes.json()) as { conversation?: { id?: string } };
+  const conversationId = data.conversation?.id || '';
+  if (conversationId) {
+    store.recordSyncedConversation({
+      projectId: project.id,
+      sourceAgent: 'codex',
+      sourceSessionId: sess.id,
+      targetAgent: 'antigravity',
+      targetConversationId: conversationId,
+      title,
+    });
+  }
+  return { sourceSessionId: sess.id, conversationId, title };
+}
+
+async function pushAgySessionToCodex(
+  project: SyncedProjectRecord,
+  sess: ConversationInfo,
+  effectiveMode: SyncMode,
+  targetCodexThreadId?: string,
+): Promise<{ method: 'queue' | 'app-server'; codexThreadId: string; title: string }> {
+  const originCodexId =
+    targetCodexThreadId || store.findOriginCodexSessionForAgy(project.id, sess.id);
+  const title = `[Antigravity] ${sess.title.slice(0, 52)}`;
+
+  if (originCodexId) {
+    const handshakeMsg =
+      `[Agent Bridge 回流] Antigravity 对话「${sess.title}」(session_id: ${sess.id}，项目: ${project.rootPath}) 已有最新进展。\n` +
+      `请先不要调用工具，只用一句话问我：“检测到 Antigravity 有新进展，是否开始同步？” 等我回复“开始同步”后，再调用 MCP 工具 read_peer_conversations(project="${project.rootPath}", session_id="${sess.id}", mode="${effectiveMode}") 和 sync_context(project="${project.rootPath}") 拉取最新记录继续工作。`;
+
+    queueMessageToCodexThread({
+      threadId: originCodexId,
+      cwd: project.rootPath,
+      message: handshakeMsg,
+    });
+    store.logActivity(
+      project.id,
+      'system',
+      'queued_to_codex',
+      `已将 Antigravity 对话「${sess.title.slice(0, 30)}」回流排队到原 Codex 聊天框 (${originCodexId.slice(0, 8)})`,
+    );
+    return { method: 'queue', codexThreadId: originCodexId, title };
+  }
+
+  const standbyPrompt =
+    `[Agent Bridge 绑定] 项目「${project.name}」(${project.rootPath}) | Antigravity 会话：${sess.title} (session_id: ${sess.id}，默认粒度: ${effectiveMode})。\n` +
+    `不要调用任何工具，也不要读取任何文件。只回复这一句话：“当前窗口已关联 Antigravity 对话「${sess.title.slice(0, 36)}」，是否开始同步信息？回复「开始同步」后我将拉取上下文并继续工作。”\n` +
+    `等我后续回复“开始同步”或类似确认时，你再调用 MCP 工具 read_peer_conversations(project="${project.rootPath}", session_id="${sess.id}", mode="${effectiveMode}") 和 sync_context(project="${project.rootPath}") 正式拉取记录并继续。`;
+
+  const created = await createCodexStandbyThread({
+    cwd: project.rootPath,
+    title,
+    prompt: standbyPrompt,
+  });
+
+  store.recordSyncedConversation({
+    projectId: project.id,
+    sourceAgent: 'antigravity',
+    sourceSessionId: sess.id,
+    targetAgent: 'codex',
+    targetConversationId: created.threadId,
+    title,
+  });
+  store.logActivity(
+    project.id,
+    'system',
+    'pushed_to_codex',
+    `已在 Codex 左侧创建待同步接力窗口「${title.slice(0, 36)}」(${created.threadId.slice(0, 8)})`,
+  );
+  return { method: 'app-server', codexThreadId: created.threadId, title };
+}
+
+function snapshotPollerBaseline(project: SyncedProjectRecord): ProjectPollerBaseline {
+  const codexIds = new Set(getConversationsForProject(project.rootPath, 'codex').map((c) => c.id));
+  const agyIds = new Set(
+    getConversationsForProject(project.rootPath, 'antigravity').map((c) => c.id),
+  );
+  const baseline = { initialCodexIds: codexIds, initialAgyIds: agyIds };
+  pollerBaselines.set(project.id, baseline);
+  return baseline;
+}
+
+async function runNewWindowPollerTick(): Promise<void> {
+  if (pollerRunning) return;
+  pollerRunning = true;
+  try {
+    const enabledProjects = store.listProjects(true).filter((p) => p.autoSync && existsSync(p.rootPath));
+    const activeIds = new Set(enabledProjects.map((p) => p.id));
+
+    // Drop baselines for disabled / autoSync-off projects
+    for (const id of pollerBaselines.keys()) {
+      if (!activeIds.has(id)) {
+        pollerBaselines.delete(id);
+      }
+    }
+
+    const nowMs = Date.now();
+    const canPushAgy = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
+
+    for (const project of enabledProjects) {
+      let baseline = pollerBaselines.get(project.id);
+      if (!baseline) {
+        // First time observing this auto-sync project: snapshot existing windows so old history is NEVER bulk-pushed
+        snapshotPollerBaseline(project);
+        continue;
+      }
+
+      // 1. Codex new windows -> Antigravity standby windows
+      if (canPushAgy) {
+        const codexSessions = getConversationsForProject(project.rootPath, 'codex');
+        for (const sess of codexSessions) {
+          if (baseline.initialCodexIds.has(sess.id)) continue;
+          if (store.isConversationKnownSynced(project.id, 'codex', sess.id)) continue;
+          if (sess.title.trim().startsWith('[Antigravity]')) continue;
+          const updatedMs = Date.parse(sess.updatedAt);
+          if (Number.isFinite(updatedMs) && nowMs - updatedMs < NEW_WINDOW_DEBOUNCE_MS) continue;
+
+          try {
+            const reg = ensureAntigravityProjectRegistered(project.rootPath, project.name);
+            const pushed = await pushCodexSessionToAntigravity(project, reg.id, sess, project.syncMode);
+            if (pushed.conversationId) {
+              store.logActivity(
+                project.id,
+                'system',
+                'auto_synced_to_antigravity',
+                `后台轮询检测到 Codex 新窗口，已在 Antigravity 创建待机窗口「${pushed.title.slice(0, 36)}」`,
+              );
+            }
+          } catch (err) {
+            console.error('[poller] Codex -> Antigravity failed:', err instanceof Error ? err.message : err);
+          }
+        }
+      }
+
+      // 2. Antigravity new windows -> Codex standby windows
+      const agySessions = getConversationsForProject(project.rootPath, 'antigravity');
+      for (const sess of agySessions) {
+        if (baseline.initialAgyIds.has(sess.id)) continue;
+        if (store.isConversationKnownSynced(project.id, 'antigravity', sess.id)) continue;
+        if (sess.title.trim().startsWith('[Codex]')) continue;
+        const updatedMs = Date.parse(sess.updatedAt);
+        if (Number.isFinite(updatedMs) && nowMs - updatedMs < NEW_WINDOW_DEBOUNCE_MS) continue;
+
+        try {
+          const pushed = await pushAgySessionToCodex(project, sess, project.syncMode);
+          store.logActivity(
+            project.id,
+            'system',
+            'auto_synced_to_codex',
+            `后台轮询检测到 Antigravity 新窗口，已在 Codex 创建待机窗口「${pushed.title.slice(0, 36)}」`,
+          );
+        } catch (err) {
+          console.error('[poller] Antigravity -> Codex failed:', err instanceof Error ? err.message : err);
+        }
+      }
+    }
+  } finally {
+    pollerRunning = false;
+  }
+}
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -93,13 +318,20 @@ async function handleApi(
     // 1. Discover all projects across Antigravity + Codex + registered DB
     if (method === 'GET' && pathname === '/api/projects') {
       const projects = getFullDiscoveryView(store).map((p) => {
-        const syncedCodexIds = p.syncConfig
-          ? store
-              .listSyncedConversations(p.syncConfig.id)
-              .filter((s) => s.sourceAgent === 'codex' && s.targetAgent === 'antigravity')
-              .map((s) => s.sourceSessionId)
-          : [];
-        return { ...p, syncedCodexIds };
+        const syncedList = p.syncConfig ? store.listSyncedConversations(p.syncConfig.id) : [];
+        const syncedCodexSet = new Set<string>();
+        const syncedAgySet = new Set<string>();
+        for (const s of syncedList) {
+          if (s.sourceAgent === 'codex') syncedCodexSet.add(s.sourceSessionId);
+          if (s.targetAgent === 'codex') syncedCodexSet.add(s.targetConversationId);
+          if (s.sourceAgent === 'antigravity') syncedAgySet.add(s.sourceSessionId);
+          if (s.targetAgent === 'antigravity') syncedAgySet.add(s.targetConversationId);
+        }
+        return {
+          ...p,
+          syncedCodexIds: Array.from(syncedCodexSet),
+          syncedAgyIds: Array.from(syncedAgySet),
+        };
       });
       return sendJson(res, 200, { projects });
     }
@@ -209,52 +441,9 @@ async function handleApi(
       const effectiveMode = mode ?? project.syncMode;
 
       for (const sess of targets) {
-        const title = `[Codex] ${sess.title.slice(0, 52)}`;
-        // Ultra-lightweight lazy handshake prompt (~80 chars, avoids dumping history until user confirms)
-        const promptText =
-          `[Agent Bridge 绑定] 项目「${project.name}」(${project.rootPath}) | Codex 会话：${sess.title} (session_id: ${sess.id}，默认粒度: ${effectiveMode})。\n` +
-          `请先不要调用任何工具，也不要读取任何文件，只用一句话礼貌询问我：“已关联 Codex 对话「${sess.title.slice(0, 36)}」，是否开始同步信息？回复「开始同步」后我将拉取上下文并继续工作。”\n` +
-          `等我后续回复“开始同步”或类似确认时，你再调用 MCP 工具 read_peer_conversations(project="${project.rootPath}", session_id="${sess.id}", mode="${effectiveMode}") 和 sync_context(project="${project.rootPath}") 正式拉取记录并继续。`;
-
-        const apiRes = await fetch(
-          `http://${lsAddr}/product.v1.ConversationService/CreateConversation`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Connect-Protocol-Version': '1',
-              'x-antigravity-csrf-token': csrf,
-            },
-            body: JSON.stringify({
-              projectId: reg.id,
-              title,
-              model: 'flash_lite',
-              tags: ['agent-bridge'],
-              prompt: [{ text: promptText }],
-            }),
-          },
-        );
-
-        if (!apiRes.ok) {
-          const errText = await apiRes.text();
-          return sendJson(res, 502, {
-            error: `Antigravity 创建对话失败 (${apiRes.status}): ${errText.slice(0, 200)}`,
-            created,
-          });
-        }
-
-        const data = (await apiRes.json()) as { conversation?: { id?: string } };
-        const conversationId = data.conversation?.id || '';
-        if (conversationId) {
-          store.recordSyncedConversation({
-            projectId: project.id,
-            sourceAgent: 'codex',
-            sourceSessionId: sess.id,
-            targetAgent: 'antigravity',
-            targetConversationId: conversationId,
-            title,
-          });
-          created.push({ sourceSessionId: sess.id, conversationId, title });
+        const pushed = await pushCodexSessionToAntigravity(project, reg.id, sess, effectiveMode);
+        if (pushed.conversationId) {
+          created.push(pushed);
         }
       }
 
@@ -273,71 +462,83 @@ async function handleApi(
       });
     }
 
-    // 2d. Push/Sync an Antigravity conversation back to Codex (queue into original thread or create new lightweight thread)
+    // 2d. Push/Sync Antigravity conversation(s) to Codex (queue into original thread or create real vscode standby thread)
     if (method === 'POST' && pathname === '/api/sync-to-codex') {
       const body = await readJsonBody(req);
       const rootPath = resolve(String(body.rootPath || ''));
       const sessionId = typeof body.sessionId === 'string' ? body.sessionId : undefined;
+      const sessionIds = Array.isArray(body.sessionIds)
+        ? body.sessionIds.map(String).filter(Boolean)
+        : undefined;
+      const syncAll = body.syncAll === true;
       const targetCodexThreadId =
         typeof body.targetCodexThreadId === 'string' ? body.targetCodexThreadId : undefined;
       const mode = body.mode === 'full' ? 'full' : body.mode === 'summary' ? 'summary' : undefined;
 
       const project = store.upsertProject({ rootPath, enabled: true });
       const agySessions = getConversationsForProject(project.rootPath, 'antigravity');
-      const targetAgy = sessionId
-        ? agySessions.find((s) => s.id === sessionId)
-        : agySessions[0];
 
-      if (!targetAgy) {
-        return sendJson(res, 404, { error: '该项目下暂无 Antigravity 对话可回流到 Codex' });
+      let targets = agySessions;
+      if (sessionIds && sessionIds.length > 0) {
+        const wanted = new Set(sessionIds);
+        targets = agySessions.filter((s) => wanted.has(s.id)).reverse();
+      } else if (syncAll) {
+        targets = agySessions
+          .filter((s) => !store.isConversationKnownSynced(project.id, 'antigravity', s.id))
+          .reverse();
+      } else if (sessionId) {
+        targets = agySessions.filter((s) => s.id === sessionId);
+      } else {
+        targets = agySessions.slice(0, 1);
       }
 
-      const effectiveMode = mode ?? project.syncMode;
-      const originCodexId =
-        targetCodexThreadId || store.findOriginCodexSessionForAgy(project.id, targetAgy.id);
-
-      const handshakeMsg =
-        `[Agent Bridge 回流] Antigravity 对话「${targetAgy.title}」(session_id: ${targetAgy.id}，项目: ${project.rootPath}) 已有最新进展。\n` +
-        `请先不要调用工具，只用一句话问我：“检测到 Antigravity 有新进展，是否开始同步？” 等我回复“开始同步”后，再调用 MCP 工具 read_peer_conversations(project="${project.rootPath}", session_id="${targetAgy.id}", mode="${effectiveMode}") 和 sync_context(project="${project.rootPath}") 拉取最新记录继续工作。`;
-
-      if (originCodexId) {
-        // Queue lightweight handshake message directly into the original Codex thread
-        execFileSync(
-          'codex',
-          ['queue', '--thread', originCodexId, '-C', project.rootPath, '--message', handshakeMsg],
-          { encoding: 'utf8', timeout: 15000 },
-        );
-        store.logActivity(
-          project.id,
-          'system',
-          'queued_to_codex',
-          `已将 Antigravity 对话「${targetAgy.title.slice(0, 30)}」回流排队到原 Codex 聊天框 (${originCodexId.slice(0, 8)})`,
-        );
+      if (targets.length === 0) {
         return sendJson(res, 200, {
           ok: true,
-          method: 'queue',
-          codexThreadId: originCodexId,
-          message: `已将同步提示排队放回原 Codex 聊天框（零额外 Token 消耗），切回 Codex 即可看到并继续！`,
+          createdCount: 0,
+          queuedCount: 0,
+          created: [],
+          queued: [],
+          message: '没有需要同步到 Codex 的 Antigravity 对话（可能均已同步过）。',
         });
       }
 
-      // Otherwise create a new lightweight Codex thread in this project folder
-      const out = execFileSync(
-        'codex',
-        ['exec', '-C', project.rootPath, '--skip-git-repo-check', handshakeMsg],
-        { encoding: 'utf8', timeout: 45000 },
-      );
-      store.logActivity(
-        project.id,
-        'system',
-        'pushed_to_codex',
-        `已在 Codex 项目目录下创建接力对话（来源 Antigravity: ${targetAgy.title.slice(0, 30)}）`,
-      );
+      const effectiveMode = mode ?? project.syncMode;
+      const created: Array<{ sourceSessionId: string; codexThreadId: string; title: string }> = [];
+      const queued: Array<{ sourceSessionId: string; codexThreadId: string; title: string }> = [];
+
+      for (const sess of targets) {
+        const resItem = await pushAgySessionToCodex(
+          project,
+          sess,
+          effectiveMode,
+          targets.length === 1 ? targetCodexThreadId : undefined,
+        );
+        if (resItem.method === 'queue') {
+          queued.push({
+            sourceSessionId: sess.id,
+            codexThreadId: resItem.codexThreadId,
+            title: resItem.title,
+          });
+        } else {
+          created.push({
+            sourceSessionId: sess.id,
+            codexThreadId: resItem.codexThreadId,
+            title: resItem.title,
+          });
+        }
+      }
+
+      const msgParts: string[] = [];
+      if (created.length > 0) msgParts.push(`已在 Codex 左侧新建 ${created.length} 个待机窗口`);
+      if (queued.length > 0) msgParts.push(`已向原 Codex 窗口回流 ${queued.length} 条同步提醒`);
       return sendJson(res, 200, {
         ok: true,
-        method: 'exec',
-        preview: out.slice(0, 200),
-        message: '已在 Codex 对应项目下创建待同步接力聊天框！',
+        createdCount: created.length,
+        queuedCount: queued.length,
+        created,
+        queued,
+        message: msgParts.join('，') || '已完成同步',
       });
     }
 
@@ -362,6 +563,9 @@ async function handleApi(
       const messages = syncConfig ? store.listHandoffMessages(syncConfig.id, { limit: 30 }) : [];
       const activities = syncConfig ? store.listActivities(syncConfig.id, 30) : [];
       const syncedConversations = syncConfig ? store.listSyncedConversations(syncConfig.id) : [];
+      const projectSkills = existsSync(normalized)
+        ? scanProjectSkills(normalized)
+        : { rootPath: normalized, sharedDir: join(normalized, '.agents', 'skills'), items: [] };
 
       return sendJson(res, 200, {
         rootPath: normalized,
@@ -373,6 +577,7 @@ async function handleApi(
         messages,
         activities,
         syncedConversations,
+        projectSkills,
       });
     }
 
@@ -492,6 +697,63 @@ async function handleApi(
       return sendJson(res, 200, { synced: true, name, from, to, ...result });
     }
 
+    // 12. Global Skills status & diff
+    if (method === 'GET' && pathname === '/api/skills/status') {
+      return sendJson(res, 200, getGlobalSkillsStatus());
+    }
+
+    // 13. Sync or update a global Skill between Antigravity and Codex
+    if (method === 'POST' && pathname === '/api/skills/sync') {
+      const body = await readJsonBody(req);
+      const name = String(body.name || '');
+      const from = body.from as AgentKind;
+      const to = body.to as AgentKind;
+      const mode: SkillSyncMode = body.mode === 'copy' ? 'copy' : 'symlink';
+      const overwrite = body.overwrite === true;
+      if (!name || (from !== 'antigravity' && from !== 'codex') || (to !== 'antigravity' && to !== 'codex')) {
+        return sendJson(res, 400, { error: '参数不完整' });
+      }
+      const result = syncGlobalSkill({ name, from, to, mode, overwrite });
+      return sendJson(res, 200, { synced: true, ...result });
+    }
+
+    // 14. Safely unlink a symlinked global Skill (never deletes real source dir)
+    if (method === 'POST' && pathname === '/api/skills/unlink') {
+      const body = await readJsonBody(req);
+      const name = String(body.name || '');
+      const side = body.side as AgentKind;
+      if (!name || (side !== 'antigravity' && side !== 'codex')) {
+        return sendJson(res, 400, { error: '参数不完整' });
+      }
+      const result = unlinkGlobalSkill({ name, side });
+      return sendJson(res, 200, { unlinked: true, ...result });
+    }
+
+    // 15. Clean up a broken symlink in global skills dir
+    if (method === 'POST' && pathname === '/api/skills/cleanup-broken') {
+      const body = await readJsonBody(req);
+      const name = String(body.name || '');
+      const side = body.side as AgentKind;
+      if (!name || (side !== 'antigravity' && side !== 'codex')) {
+        return sendJson(res, 400, { error: '参数不完整' });
+      }
+      const result = cleanupBrokenGlobalSkill({ name, side });
+      return sendJson(res, 200, { cleaned: true, ...result });
+    }
+
+    // 16. Link a project-level single-agent skill into .agents/skills/
+    if (method === 'POST' && pathname === '/api/project-skills/link') {
+      const body = await readJsonBody(req);
+      const rootPath = String(body.rootPath || '');
+      const name = String(body.name || '');
+      const fromRelativeDir = String(body.fromRelativeDir || '');
+      if (!rootPath || !name || !fromRelativeDir) {
+        return sendJson(res, 400, { error: '参数不完整' });
+      }
+      const result = linkProjectSkillToShared({ rootPath, name, fromRelativeDir });
+      return sendJson(res, 200, { linked: true, ...result });
+    }
+
     return sendJson(res, 404, { error: 'API 路由不存在' });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -510,4 +772,9 @@ const server = createServer((req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`Agent Bridge Web UI running at http://${HOST}:${PORT}`);
+  // Initialize baseline immediately so pre-existing windows are never retroactively pushed
+  void runNewWindowPollerTick();
+  setInterval(() => {
+    void runNewWindowPollerTick();
+  }, POLL_INTERVAL_MS);
 });

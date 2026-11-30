@@ -88,7 +88,7 @@ export function buildSyncContextPacket(
     store.markMessagesRead(unreadMessages.map((m) => m.id));
   }
 
-  // Locate peer's latest (or requested) conversation for this project
+  // Locate peer's conversations for this project (multi-window incremental awareness)
   const peerConversations = getConversationsForProject(project.rootPath, peerAgent);
   const targetSession = options?.sessionId
     ? peerConversations.find((c) => c.id === options.sessionId) || null
@@ -97,22 +97,89 @@ export function buildSyncContextPacket(
   let peerConversationDigest = `（${peerAgent} 在该项目下尚无本地对话记录）`;
   let peerNewTurnsCount = 0;
   let peerTotalTurnsCount = 0;
+  let updatedWindowsSummary = '';
 
-  if (targetSession) {
-    const turns = parseConversationFile(peerAgent, targetSession.sourcePath);
-    const cursor = store.getCursor(project.id, readerAgent, peerAgent);
-    const afterIndex =
-      incremental && cursor && cursor.lastSessionId === targetSession.id
-        ? cursor.lastTurnIndex
+  if (options?.sessionId) {
+    // Explicit single-session read
+    if (targetSession) {
+      const turns = parseConversationFile(peerAgent, targetSession.sourcePath);
+      const afterIndex = incremental
+        ? store.getSessionCursor(project.id, readerAgent, peerAgent, targetSession.id)
         : -1;
+      const digest = formatConversationDigest(turns, mode, { afterIndex });
+      peerConversationDigest = digest.formatted;
+      peerNewTurnsCount = digest.returnedTurns.length;
+      peerTotalTurnsCount = digest.totalTurns;
+      if (advanceCursor && digest.lastTurnIndex >= 0) {
+        store.saveSessionCursor(project.id, readerAgent, peerAgent, targetSession.id, digest.lastTurnIndex);
+      }
+    }
+  } else if (peerConversations.length > 0) {
+    // Scan up to 10 most recent peer windows so new windows opened in parallel are never missed
+    const candidates = peerConversations.slice(0, 10);
+    const activeWindows: Array<{
+      session: ConversationInfo;
+      turns: ReturnType<typeof parseConversationFile>;
+      afterIndex: number;
+      newCount: number;
+    }> = [];
 
-    const digest = formatConversationDigest(turns, mode, { afterIndex });
-    peerConversationDigest = digest.formatted;
-    peerNewTurnsCount = digest.returnedTurns.length;
-    peerTotalTurnsCount = digest.totalTurns;
+    for (const conv of candidates) {
+      const turns = parseConversationFile(peerAgent, conv.sourcePath);
+      const afterIndex = incremental
+        ? store.getSessionCursor(project.id, readerAgent, peerAgent, conv.id)
+        : -1;
+      const newCount = turns.filter((t) => t.index > afterIndex).length;
+      if (newCount > 0) {
+        activeWindows.push({ session: conv, turns, afterIndex, newCount });
+      }
+    }
 
-    if (advanceCursor && digest.lastTurnIndex >= 0) {
-      store.saveCursor(project.id, readerAgent, peerAgent, targetSession.id, digest.lastTurnIndex);
+    if (activeWindows.length === 0 && targetSession) {
+      const turns = parseConversationFile(peerAgent, targetSession.sourcePath);
+      peerTotalTurnsCount = turns.length;
+      peerNewTurnsCount = 0;
+      peerConversationDigest = `（自上次同步以来，${peerAgent} 在该项目下暂无新增对话轮次）`;
+    } else if (activeWindows.length > 0) {
+      const MAX_DETAILED_WINDOWS = 3;
+      const detailed = activeWindows.slice(0, MAX_DETAILED_WINDOWS);
+      const overflow = activeWindows.slice(MAX_DETAILED_WINDOWS);
+      const perWindowMaxChars = detailed.length === 1 ? 14000 : Math.floor(14000 / detailed.length);
+
+      const blocks: string[] = [];
+      for (const item of detailed) {
+        const digest = formatConversationDigest(item.turns, mode, {
+          afterIndex: item.afterIndex,
+          maxChars: perWindowMaxChars,
+        });
+        peerNewTurnsCount += digest.returnedTurns.length;
+        peerTotalTurnsCount += digest.totalTurns;
+        blocks.push(
+          `### 窗口：${item.session.title}（session_id: \`${item.session.id}\` · 新增 ${digest.returnedTurns.length} / 共 ${digest.totalTurns} 轮）\n${digest.formatted}`,
+        );
+        if (advanceCursor && digest.lastTurnIndex >= 0) {
+          store.saveSessionCursor(
+            project.id,
+            readerAgent,
+            peerAgent,
+            item.session.id,
+            digest.lastTurnIndex,
+          );
+        }
+      }
+
+      if (overflow.length > 0) {
+        const overflowLines = overflow.map(
+          (w) =>
+            `- **${w.session.title}**（session_id: \`${w.session.id}\` · 新增 ${w.newCount} 轮 · 更新于 ${w.session.updatedAt.slice(0, 16).replace('T', ' ')}）`,
+        );
+        blocks.push(
+          `### 其余有新进展的窗口（可按需调用 \`read_peer_conversations\` 指定 \`session_id\` 查看）\n${overflowLines.join('\n')}`,
+        );
+      }
+
+      updatedWindowsSummary = `共 ${activeWindows.length} 个窗口有新进展`;
+      peerConversationDigest = blocks.join('\n\n');
     }
   }
 
@@ -179,7 +246,11 @@ export function buildSyncContextPacket(
 
   briefParts.push(
     `## ${peerAgent} 最近对话记录` +
-      (targetSession ? `（会话：${targetSession.title} · 共 ${peerTotalTurnsCount} 轮，本次返回 ${peerNewTurnsCount} 轮）` : '') +
+      (updatedWindowsSummary
+        ? `（${updatedWindowsSummary} · 本次返回 ${peerNewTurnsCount} 轮）`
+        : targetSession
+          ? `（会话：${targetSession.title} · 共 ${peerTotalTurnsCount} 轮，本次返回 ${peerNewTurnsCount} 轮）`
+          : '') +
       `\n${peerConversationDigest}`,
   );
 

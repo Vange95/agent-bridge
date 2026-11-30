@@ -135,7 +135,9 @@ export function discoverCodexConversations(): ConversationInfo[] {
       .prepare(
         `SELECT id, cwd, title, rollout_path, updated_at, updated_at_ms
          FROM threads
-         WHERE archived = 0 AND cwd IS NOT NULL AND cwd <> ''
+         WHERE archived = 0
+           AND cwd IS NOT NULL AND cwd <> ''
+           AND (source IS NULL OR (source <> 'exec' AND source NOT LIKE '{%'))
          ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC
          LIMIT 500`,
       )

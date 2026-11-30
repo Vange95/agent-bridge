@@ -11,6 +11,8 @@ const state = {
   previewMode: 'full',
   conversationData: null,
   mcpStatus: null,
+  skillsStatus: null,
+  skillSyncMode: 'symlink',
   expandedPaths: new Set(),
   checkedSessions: new Map(), // rootPath -> Set<sessionId>
   pendingSyncProject: null,
@@ -87,12 +89,14 @@ document.getElementById('btnThemeToggle').addEventListener('click', () => {
 });
 
 async function loadAll() {
-  const [projRes, mcpRes] = await Promise.all([
+  const [projRes, mcpRes, skillsRes] = await Promise.all([
     api('/api/projects'),
     api('/api/mcp/status'),
+    api('/api/skills/status').catch(() => null),
   ]);
   state.projects = projRes.projects || [];
   state.mcpStatus = mcpRes;
+  state.skillsStatus = skillsRes;
   renderBridgePills();
 
   // Auto-select first project if none selected yet
@@ -103,6 +107,9 @@ async function loadAll() {
   renderProjectList();
   if (state.view === 'mcp') {
     renderMcpView();
+  }
+  if (state.view === 'skills') {
+    renderSkillsView();
   }
   if (state.selectedPath) {
     await loadProjectDetail(state.selectedPath);
@@ -355,13 +362,18 @@ function renderDetailPane() {
   const projMeta = state.projects.find((p) => p.rootPath === d.rootPath);
   const displayName = sc?.name || projMeta?.name || d.rootPath.split('/').pop();
 
-  const syncedCodexIds = new Set(
-    (d.syncedConversations || [])
-      .filter((s) => s.sourceAgent === 'codex' && s.targetAgent === 'antigravity')
-      .map((s) => s.sourceSessionId),
-  );
+  const syncedCodexIds = new Set();
+  const syncedAgyIds = new Set();
+  for (const s of d.syncedConversations || []) {
+    if (s.sourceAgent === 'codex') syncedCodexIds.add(s.sourceSessionId);
+    if (s.targetAgent === 'codex') syncedCodexIds.add(s.targetConversationId);
+    if (s.sourceAgent === 'antigravity') syncedAgyIds.add(s.sourceSessionId);
+    if (s.targetAgent === 'antigravity') syncedAgyIds.add(s.targetConversationId);
+  }
   const codexConvList = (d.conversations || []).filter((c) => c.agent === 'codex');
+  const agyConvList = (d.conversations || []).filter((c) => c.agent === 'antigravity');
   const pendingCodexCount = codexConvList.filter((c) => !syncedCodexIds.has(c.id)).length;
+  const pendingAgyCount = agyConvList.filter((c) => !syncedAgyIds.has(c.id)).length;
 
   pane.innerHTML = `
     <div class="panel">
@@ -377,7 +389,14 @@ function renderDetailPane() {
           ${
             enabled && codexConvList.length > 0
               ? `<button id="btnPushAllToAgy" class="btn btn-sm btn-primary" title="将该项目下所有未同步的 Codex 聊天框批量推送到 Antigravity">
-                  ${pendingCodexCount > 0 ? `同步全部对话到 Antigravity (${pendingCodexCount})` : '全部对话已同步 ✓'}
+                  ${pendingCodexCount > 0 ? `同步到 Antigravity (${pendingCodexCount})` : 'Codex 已全部同步 ✓'}
+                </button>`
+              : ''
+          }
+          ${
+            enabled && agyConvList.length > 0
+              ? `<button id="btnPushAllToCodex" class="btn btn-sm ${pendingAgyCount > 0 ? 'btn-primary' : 'btn-subtle'}" title="将该项目下所有未同步的 Antigravity 聊天框同步到 Codex 左侧">
+                  ${pendingAgyCount > 0 ? `同步到 Codex (${pendingAgyCount})` : 'Antigravity 已全部同步 ✓'}
                 </button>`
               : ''
           }
@@ -431,6 +450,7 @@ function renderDetailPane() {
     <div class="panel">
       <div class="tabs">
         <button class="tab ${state.activeTab === 'conversations' ? 'active' : ''}" data-tab="conversations">对话时间线 (${d.conversations.length})</button>
+        <button class="tab ${state.activeTab === 'skills' ? 'active' : ''}" data-tab="skills">项目 Skills (${(d.projectSkills?.items || []).length})</button>
         <button class="tab ${state.activeTab === 'memory' ? 'active' : ''}" data-tab="memory">共享记忆</button>
         <button class="tab ${state.activeTab === 'messages' ? 'active' : ''}" data-tab="messages">交接消息 (${d.messages.length})</button>
         <button class="tab ${state.activeTab === 'activities' ? 'active' : ''}" data-tab="activities">活动记录 (${d.activities.length})</button>
@@ -459,6 +479,28 @@ function renderDetailPane() {
       } else {
         showToast(res.message || '所有对话均已同步');
       }
+      await loadAll();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btnPushAllToCodex')?.addEventListener('click', async () => {
+    const btn = document.getElementById('btnPushAllToCodex');
+    btn.disabled = true;
+    btn.textContent = '正在同步到 Codex...';
+    try {
+      const res = await api('/api/sync-to-codex', {
+        method: 'POST',
+        body: JSON.stringify({
+          rootPath: d.rootPath,
+          syncAll: true,
+          mode: syncMode,
+        }),
+      });
+      showToast(res.message || '已完成同步到 Codex');
       await loadAll();
     } catch (err) {
       showToast(err.message);
@@ -527,15 +569,20 @@ function renderTabBody(d) {
     if (d.conversations.length === 0) {
       return `<p class="muted" style="padding:12px 0;">该项目下尚未检测到 Antigravity 或 Codex 的本地对话记录。</p>`;
     }
-    const syncedCodexIds = new Set(
-      (d.syncedConversations || [])
-        .filter((s) => s.sourceAgent === 'codex' && s.targetAgent === 'antigravity')
-        .map((s) => s.sourceSessionId),
-    );
+    const syncedCodexIds = new Set();
+    const syncedAgyIds = new Set();
+    for (const s of d.syncedConversations || []) {
+      if (s.sourceAgent === 'codex') syncedCodexIds.add(s.sourceSessionId);
+      if (s.targetAgent === 'codex') syncedCodexIds.add(s.targetConversationId);
+      if (s.sourceAgent === 'antigravity') syncedAgyIds.add(s.sourceSessionId);
+      if (s.targetAgent === 'antigravity') syncedAgyIds.add(s.targetConversationId);
+    }
     const listHtml = d.conversations
       .map((c) => {
         const active = state.selectedConversation?.id === c.id && state.selectedConversation?.agent === c.agent;
-        const isSynced = c.agent === 'codex' && syncedCodexIds.has(c.id);
+        const isSynced =
+          (c.agent === 'codex' && syncedCodexIds.has(c.id)) ||
+          (c.agent === 'antigravity' && syncedAgyIds.has(c.id));
         return `
           <div class="conv-item ${active ? 'active' : ''}" data-conv-id="${esc(c.id)}" data-conv-agent="${esc(c.agent)}">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;gap:6px;">
@@ -555,14 +602,21 @@ function renderTabBody(d) {
     if (state.conversationData && state.selectedConversation) {
       const cd = state.conversationData;
       const canPushToAgy = state.selectedConversation.agent === 'codex' && d.syncConfig?.enabled;
-      const alreadyOne = syncedCodexIds.has(state.selectedConversation.id);
+      const canPushToCodex = state.selectedConversation.agent === 'antigravity' && d.syncConfig?.enabled;
+      const alreadyCodexSynced = syncedCodexIds.has(state.selectedConversation.id);
+      const alreadyAgySynced = syncedAgyIds.has(state.selectedConversation.id);
       previewHtml = `
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:8px;flex-wrap:wrap;">
           <div class="muted">共 ${cd.totalTurns} 轮 · ${cd.mode === 'full' ? '完整原文' : '精简摘要'}</div>
           <div style="display:flex;align-items:center;gap:8px;">
             ${
               canPushToAgy
-                ? `<button id="btnPushSingleToAgy" class="btn btn-sm ${alreadyOne ? 'btn-subtle' : 'btn-primary'}">${alreadyOne ? '重新推送到 Antigravity' : '推送此条到 Antigravity'}</button>`
+                ? `<button id="btnPushSingleToAgy" class="btn btn-sm ${alreadyCodexSynced ? 'btn-subtle' : 'btn-primary'}">${alreadyCodexSynced ? '重新推送到 Antigravity' : '推送此条到 Antigravity'}</button>`
+                : ''
+            }
+            ${
+              canPushToCodex
+                ? `<button id="btnPushSingleToCodex" class="btn btn-sm ${alreadyAgySynced ? 'btn-subtle' : 'btn-primary'}">${alreadyAgySynced ? '回流提醒到 Codex' : '同步此条到 Codex'}</button>`
                 : ''
             }
             <div class="mode-segment">
@@ -666,6 +720,60 @@ function renderTabBody(d) {
     `;
   }
 
+  if (state.activeTab === 'skills') {
+    const pSkills = d.projectSkills?.items || [];
+    if (pSkills.length === 0) {
+      return `
+        <div style="padding:12px 0;">
+          <p class="muted">当前项目下暂未检测到项目级 Skill。</p>
+          <p class="muted" style="margin-top:6px;">提示：将项目专属 Skill 放入 <code>.agents/skills/&lt;skill-name&gt;/SKILL.md</code>，Antigravity 与 Codex 将自动共用同一目录，无需手动同步。</p>
+        </div>
+      `;
+    }
+    return `
+      <p class="muted" style="margin:8px 0 12px;">
+        项目级 Skill 位于 <code>.agents/skills/</code> 时天然由 Antigravity 与 Codex 自动共享；若检测到仅单边目录（如 <code>.agent/skills/</code>），可一键在 <code>.agents/skills/</code> 中建立相对软链接共享。
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Skill 名称</th>
+            <th>目录路径</th>
+            <th>共享状态</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${pSkills
+            .map((s) => {
+              let statusBadge = '<span class="badge badge-sync">已共享（项目级 .agents/skills/）</span>';
+              let actionHtml = '<span class="muted">双端自动共享</span>';
+              if (s.status === 'agy_only_dir') {
+                statusBadge = '<span class="badge badge-warn">仅 Antigravity 目录</span>';
+                actionHtml = `<button class="btn btn-sm btn-primary btn-link-proj-skill" data-name="${esc(s.name)}" data-from="${esc(s.relativeDir)}">软链到 .agents/skills/</button>`;
+              } else if (s.status === 'broken') {
+                statusBadge = '<span class="badge badge-danger">死链异常</span>';
+                actionHtml = '<span class="muted">请检查软链接目标</span>';
+              }
+              return `
+                <tr>
+                  <td class="skill-name-cell">
+                    <strong>${esc(s.name)}</strong>
+                    ${s.version ? `<span class="badge badge-muted" style="margin-left:6px;">v${esc(s.version)}</span>` : ''}
+                    ${s.description ? `<div class="skill-desc" title="${esc(s.description)}">${esc(s.description)}</div>` : ''}
+                  </td>
+                  <td><code>${esc(s.relativeDir)}</code>${s.isSymlink ? ' <span class="badge badge-link">软链接</span>' : ''}</td>
+                  <td>${statusBadge}</td>
+                  <td>${actionHtml}</td>
+                </tr>
+              `;
+            })
+            .join('')}
+        </tbody>
+      </table>
+    `;
+  }
+
   if (d.activities.length === 0) {
     return `<p class="muted" style="padding:12px 0;">暂无活动记录。</p>`;
   }
@@ -715,6 +823,29 @@ function bindTabEvents(d) {
         }),
       });
       showToast(`已推送到 Antigravity：${res.title}`);
+      await loadAll();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btnPushSingleToCodex')?.addEventListener('click', async () => {
+    if (!state.selectedConversation) return;
+    const btn = document.getElementById('btnPushSingleToCodex');
+    btn.disabled = true;
+    btn.textContent = '同步中...';
+    try {
+      const res = await api('/api/sync-to-codex', {
+        method: 'POST',
+        body: JSON.stringify({
+          rootPath: d.rootPath,
+          sessionId: state.selectedConversation.id,
+          mode: state.previewMode,
+        }),
+      });
+      showToast(res.message || '已同步到 Codex');
       await loadAll();
     } catch (err) {
       showToast(err.message);
@@ -778,6 +909,25 @@ function bindTabEvents(d) {
     } catch (err) {
       showToast(err.message);
     }
+  });
+
+  document.querySelectorAll('.btn-link-proj-skill').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const name = btn.getAttribute('data-name');
+      const fromRelativeDir = btn.getAttribute('data-from');
+      btn.disabled = true;
+      try {
+        await api('/api/project-skills/link', {
+          method: 'POST',
+          body: JSON.stringify({ rootPath: d.rootPath, name, fromRelativeDir }),
+        });
+        showToast(`已将项目 Skill「${name}」软链至 .agents/skills/ 共享`);
+        await loadProjectDetail(d.rootPath);
+      } catch (err) {
+        showToast(err.message);
+        btn.disabled = false;
+      }
+    });
   });
 }
 
@@ -889,22 +1039,290 @@ function renderMcpView() {
   });
 }
 
-// Navigation & Modals
-document.getElementById('btnViewProjects').addEventListener('click', () => {
-  state.view = 'projects';
-  document.getElementById('viewProjects').classList.remove('hidden');
-  document.getElementById('viewMcp').classList.add('hidden');
-  document.getElementById('btnViewProjects').classList.add('active');
-  document.getElementById('btnViewMcp').classList.remove('active');
-});
+function renderSkillsView() {
+  const s = state.skillsStatus;
+  const summaryEl = document.getElementById('skillsDirSummary');
+  const tableEl = document.getElementById('globalSkillsTable');
+  if (!summaryEl || !tableEl) return;
 
-document.getElementById('btnViewMcp').addEventListener('click', () => {
-  state.view = 'mcp';
-  document.getElementById('viewProjects').classList.add('hidden');
-  document.getElementById('viewMcp').classList.remove('hidden');
-  document.getElementById('btnViewProjects').classList.remove('active');
-  document.getElementById('btnViewMcp').classList.add('active');
-  renderMcpView();
+  // Sync mode buttons state
+  document.querySelectorAll('[data-skill-mode]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-skill-mode') === state.skillSyncMode);
+  });
+
+  if (!s) {
+    summaryEl.innerHTML = `<span class="muted">正在扫描本机 Skills 目录...</span>`;
+    tableEl.innerHTML = '';
+    return;
+  }
+
+  const c = s.counts || {};
+  summaryEl.innerHTML = `
+    <div class="skill-dir-paths">
+      <span>Antigravity：<code>${esc(s.antigravitySkillsDir)}</code></span>
+      <span>Codex：<code>${esc(s.codexSkillsDir)}</code></span>
+    </div>
+    <div class="skill-stat-pills">
+      <span class="badge badge-muted">共 ${c.total ?? 0}</span>
+      <span class="badge badge-sync">已同步 ${(c.syncedSymlink ?? 0) + (c.syncedIndependent ?? 0)}</span>
+      ${(c.diverged ?? 0) > 0 ? `<span class="badge badge-warn">内容有差异 ${c.diverged}</span>` : ''}
+      ${(c.broken ?? 0) > 0 ? `<span class="badge badge-danger">死链异常 ${c.broken}</span>` : ''}
+    </div>
+  `;
+
+  const items = s.items || [];
+  if (items.length === 0) {
+    tableEl.innerHTML = `<p class="muted">未在 Antigravity 或 Codex 全局目录中检测到 Skill。</p>`;
+    return;
+  }
+
+  const renderSideCell = (sideInfo) => {
+    if (!sideInfo) {
+      return '<span class="badge badge-muted">未安装</span>';
+    }
+    if (sideInfo.brokenSymlink) {
+      return `
+        <div><span class="badge badge-danger">死链异常</span></div>
+        <div class="skill-meta-sub" title="${esc(sideInfo.symlinkTarget || '')}">指向缺失：<code>${esc(sideInfo.symlinkTarget || '未知')}</code></div>
+      `;
+    }
+    const roleBadge =
+      sideInfo.sourceKind === 'plugin'
+        ? `<span class="badge badge-agy">插件: ${esc(sideInfo.pluginName || 'plugin')}</span>`
+        : sideInfo.isSymlink
+          ? `<span class="badge badge-link" title="软链接目标：${esc(sideInfo.realPath || sideInfo.symlinkTarget || '')}">软链接</span>`
+          : `<span class="badge badge-sync" title="源目录：${esc(sideInfo.entryPath)}">源目录</span>`;
+    const metaParts = [];
+    if (sideInfo.version) metaParts.push(`v${sideInfo.version}`);
+    if (sideInfo.updatedAt) metaParts.push(fmtRelativeTime(sideInfo.updatedAt));
+    return `
+      <div>${roleBadge}</div>
+      ${metaParts.length > 0 ? `<div class="skill-meta-sub" title="${esc(fmtFullTime(sideInfo.updatedAt))}">${esc(metaParts.join(' · '))}</div>` : ''}
+    `;
+  };
+
+  const renderStatusAndActions = (item) => {
+    if (item.status === 'broken') {
+      const brokenBtns = [];
+      if (item.antigravity?.brokenSymlink) {
+        brokenBtns.push(
+          `<button class="btn btn-sm btn-danger btn-cleanup-skill" data-name="${esc(item.name)}" data-side="antigravity">清理 Antigravity 死链</button>`,
+        );
+      }
+      if (item.codex?.brokenSymlink) {
+        brokenBtns.push(
+          `<button class="btn btn-sm btn-danger btn-cleanup-skill" data-name="${esc(item.name)}" data-side="codex">清理 Codex 死链</button>`,
+        );
+      }
+      return `
+        <div class="skill-status-note"><span class="badge badge-danger">死链异常</span> 源目录已不存在</div>
+        <div class="skill-actions">${brokenBtns.join('')}</div>
+      `;
+    }
+
+    if (item.status === 'synced_symlink') {
+      const role = item.symlinkRole;
+      const sourceLabel =
+        role?.sourceSide === 'codex'
+          ? '源目录在 Codex'
+          : role?.sourceSide === 'antigravity'
+            ? '源目录在 Antigravity'
+            : '指向同一外部共享源';
+      const unlinkSide =
+        role?.sourceSide === 'codex'
+          ? 'antigravity'
+          : role?.sourceSide === 'antigravity'
+            ? 'codex'
+            : null;
+      return `
+        <div class="skill-status-note"><span class="badge badge-sync">已同步</span>（软链接共享 · ${sourceLabel}）</div>
+        ${
+          unlinkSide
+            ? `<div class="skill-actions">
+                <button class="btn btn-sm btn-subtle btn-unlink-skill" data-name="${esc(item.name)}" data-side="${unlinkSide}" title="仅删除 ${unlinkSide} 侧的软链接，绝不删除源目录">取消共享（仅删软链接）</button>
+              </div>`
+            : ''
+        }
+      `;
+    }
+
+    if (item.status === 'synced_independent') {
+      return `
+        <div class="skill-status-note"><span class="badge badge-sync">已同步</span>（已各自安装，内容一致，无需同步）</div>
+      `;
+    }
+
+    if (item.status === 'only_codex') {
+      return `
+        <div class="skill-status-note"><span class="badge badge-codex">仅 Codex 有</span></div>
+        <div class="skill-actions">
+          <button class="btn btn-sm btn-primary btn-sync-skill" data-name="${esc(item.name)}" data-from="codex" data-to="antigravity">同步到 Antigravity</button>
+        </div>
+      `;
+    }
+
+    if (item.status === 'only_antigravity') {
+      return `
+        <div class="skill-status-note"><span class="badge badge-agy">仅 Antigravity 有</span></div>
+        <div class="skill-actions">
+          <button class="btn btn-sm btn-primary btn-sync-skill" data-name="${esc(item.name)}" data-from="antigravity" data-to="codex">同步到 Codex</button>
+        </div>
+      `;
+    }
+
+    // diverged
+    const newerHint =
+      item.newerSide === 'codex'
+        ? ' · Codex 较新'
+        : item.newerSide === 'antigravity'
+          ? ' · Antigravity 较新'
+          : '';
+    const agyIsPlugin = item.antigravity?.sourceKind === 'plugin';
+    return `
+      <div class="skill-status-note"><span class="badge badge-warn">两边均有（内容有差异${newerHint}）</span> 可更新或各自升级至一致</div>
+      <div class="skill-actions">
+        ${
+          !agyIsPlugin
+            ? `<button class="btn btn-sm btn-subtle btn-update-skill" data-name="${esc(item.name)}" data-from="codex" data-to="antigravity">以 Codex 为准更新</button>`
+            : '<span class="muted" style="font-size:11.5px;">Antigravity 侧来自插件，请通过插件更新</span>'
+        }
+        <button class="btn btn-sm btn-subtle btn-update-skill" data-name="${esc(item.name)}" data-from="antigravity" data-to="codex">以 Antigravity 为准更新</button>
+      </div>
+    `;
+  };
+
+  tableEl.innerHTML = `
+    <table>
+      <thead>
+        <tr>
+          <th>Skill 名称</th>
+          <th>Antigravity</th>
+          <th>Codex</th>
+          <th>同步状态与操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${items
+          .map(
+            (item) => `
+            <tr>
+              <td class="skill-name-cell">
+                <strong>${esc(item.name)}</strong>
+                ${item.description ? `<div class="skill-desc" title="${esc(item.description)}">${esc(item.description)}</div>` : ''}
+              </td>
+              <td>${renderSideCell(item.antigravity)}</td>
+              <td>${renderSideCell(item.codex)}</td>
+              <td>${renderStatusAndActions(item)}</td>
+            </tr>
+          `,
+          )
+          .join('')}
+      </tbody>
+    </table>
+  `;
+
+  tableEl.querySelectorAll('.btn-sync-skill').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const name = btn.getAttribute('data-name');
+      const from = btn.getAttribute('data-from');
+      const to = btn.getAttribute('data-to');
+      btn.disabled = true;
+      try {
+        await api('/api/skills/sync', {
+          method: 'POST',
+          body: JSON.stringify({ name, from, to, mode: state.skillSyncMode, overwrite: false }),
+        });
+        const modeText = state.skillSyncMode === 'symlink' ? '软链接共享' : '独立复制';
+        showToast(`已将 Skill「${name}」通过${modeText}同步到 ${to}`);
+        await loadAll();
+      } catch (err) {
+        showToast(err.message);
+        btn.disabled = false;
+      }
+    });
+  });
+
+  tableEl.querySelectorAll('.btn-update-skill').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const name = btn.getAttribute('data-name');
+      const from = btn.getAttribute('data-from');
+      const to = btn.getAttribute('data-to');
+      btn.disabled = true;
+      try {
+        const res = await api('/api/skills/sync', {
+          method: 'POST',
+          body: JSON.stringify({ name, from, to, mode: state.skillSyncMode, overwrite: true }),
+        });
+        showToast(`已以 ${from} 为准更新 ${to} 的「${name}」${res.backupPath ? '（旧版已自动备份）' : ''}`);
+        await loadAll();
+      } catch (err) {
+        showToast(err.message);
+        btn.disabled = false;
+      }
+    });
+  });
+
+  tableEl.querySelectorAll('.btn-unlink-skill').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const name = btn.getAttribute('data-name');
+      const side = btn.getAttribute('data-side');
+      btn.disabled = true;
+      try {
+        await api('/api/skills/unlink', {
+          method: 'POST',
+          body: JSON.stringify({ name, side }),
+        });
+        showToast(`已移除 ${side} 侧的软链接「${name}」（源目录未受影响）`);
+        await loadAll();
+      } catch (err) {
+        showToast(err.message);
+        btn.disabled = false;
+      }
+    });
+  });
+
+  tableEl.querySelectorAll('.btn-cleanup-skill').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const name = btn.getAttribute('data-name');
+      const side = btn.getAttribute('data-side');
+      btn.disabled = true;
+      try {
+        await api('/api/skills/cleanup-broken', {
+          method: 'POST',
+          body: JSON.stringify({ name, side }),
+        });
+        showToast(`已清理 ${side} 侧失效死链「${name}」`);
+        await loadAll();
+      } catch (err) {
+        showToast(err.message);
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
+// Navigation & Modals
+function switchMainView(view) {
+  state.view = view;
+  document.getElementById('viewProjects').classList.toggle('hidden', view !== 'projects');
+  document.getElementById('viewMcp').classList.toggle('hidden', view !== 'mcp');
+  document.getElementById('viewSkills').classList.toggle('hidden', view !== 'skills');
+  document.getElementById('btnViewProjects').classList.toggle('active', view === 'projects');
+  document.getElementById('btnViewMcp').classList.toggle('active', view === 'mcp');
+  document.getElementById('btnViewSkills').classList.toggle('active', view === 'skills');
+  if (view === 'mcp') renderMcpView();
+  if (view === 'skills') renderSkillsView();
+}
+
+document.getElementById('btnViewProjects').addEventListener('click', () => switchMainView('projects'));
+document.getElementById('btnViewMcp').addEventListener('click', () => switchMainView('mcp'));
+document.getElementById('btnViewSkills').addEventListener('click', () => switchMainView('skills'));
+
+document.querySelectorAll('[data-skill-mode]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    state.skillSyncMode = btn.getAttribute('data-skill-mode') || 'symlink';
+    renderSkillsView();
+  });
 });
 
 document.getElementById('btnRefreshAll').addEventListener('click', async () => {

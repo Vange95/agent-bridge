@@ -23,6 +23,7 @@
       <nav class="nav-segment" aria-label="主导航">
         <button id="btnViewProjects" class="nav-pill active">项目同步</button>
         <button id="btnViewMcp" class="nav-pill">MCP 接入与同步</button>
+        <button id="btnViewSkills" class="nav-pill">Skills 共享</button>
       </nav>
 
       <div class="topbar-actions">
@@ -155,6 +156,29 @@
             </div>
           </div>
           <div id="businessMcpTable"></div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Global Skills Sharing & Diff View -->
+    <main id="viewSkills" class="mcp-view hidden">
+      <div class="mcp-container">
+        <section class="panel">
+          <div class="panel-header" style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+            <div>
+              <h2>Agent 级（全局）Skills 共享与去重</h2>
+              <p class="muted">优先采用<strong>软链接</strong>实现双端实时共享，自动去重并检测版本差异与失效死链；覆盖更新前会自动备份至 <code>~/.shared-agent-workspace/backups/skills/</code>。</p>
+            </div>
+            <div class="toggle-item" style="flex-shrink:0;">
+              <span class="muted">同步方式</span>
+              <div class="mode-segment" id="skillSyncModeGroup">
+                <button class="mode-btn active" data-skill-mode="symlink" title="推荐：创建软链接，改一处双端实时生效">软链接（推荐）</button>
+                <button class="mode-btn" data-skill-mode="copy" title="兜底：复制独立副本，互不影响">独立复制</button>
+              </div>
+            </div>
+          </div>
+          <div id="skillsDirSummary" class="skill-summary-bar"></div>
+          <div id="globalSkillsTable"></div>
         </section>
       </div>
     </main>

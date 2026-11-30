@@ -112,3 +112,78 @@ export interface ProjectMemoryFiles {
   tasks: string;
   handoff: string;
 }
+
+export type SkillSyncMode = 'symlink' | 'copy';
+
+export interface SkillSideInfo {
+  name: string;
+  entryPath: string;
+  realPath: string | null;
+  isSymlink: boolean;
+  symlinkTarget?: string;
+  brokenSymlink: boolean;
+  sourceKind: 'global' | 'plugin';
+  pluginName?: string;
+  description?: string;
+  version?: string;
+  contentHash: string | null;
+  updatedAt: string | null;
+  hasSkillMd: boolean;
+}
+
+export type GlobalSkillStatus =
+  | 'only_codex'
+  | 'only_antigravity'
+  | 'synced_symlink'
+  | 'synced_independent'
+  | 'diverged'
+  | 'broken';
+
+export interface GlobalSkillDiffItem {
+  name: string;
+  description?: string;
+  status: GlobalSkillStatus;
+  antigravity: SkillSideInfo | null;
+  codex: SkillSideInfo | null;
+  symlinkRole?: {
+    sourceSide: AgentKind | 'external';
+    linkSides: AgentKind[];
+  };
+  newerSide?: AgentKind | null;
+}
+
+export interface GlobalSkillsSummary {
+  antigravitySkillsDir: string;
+  codexSkillsDir: string;
+  items: GlobalSkillDiffItem[];
+  counts: {
+    total: number;
+    syncedSymlink: number;
+    syncedIndependent: number;
+    onlyCodex: number;
+    onlyAntigravity: number;
+    diverged: number;
+    broken: number;
+  };
+}
+
+export type ProjectSkillStatus = 'shared' | 'agy_only_dir' | 'broken';
+
+export interface ProjectSkillItem {
+  name: string;
+  description?: string;
+  version?: string;
+  status: ProjectSkillStatus;
+  relativeDir: string;
+  entryPath: string;
+  realPath: string | null;
+  isSymlink: boolean;
+  brokenSymlink: boolean;
+  updatedAt: string | null;
+}
+
+export interface ProjectSkillsSummary {
+  rootPath: string;
+  sharedDir: string;
+  items: ProjectSkillItem[];
+}

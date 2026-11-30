@@ -39,9 +39,10 @@ const AGENTS_MD_BLOCK = `${AGENTS_MD_BEGIN}
 
 本项目已通过 **Agent Bridge** 开启 **Antigravity ↔ Codex** 共享同步。为了让两个 Agent 用起来像同一个 Agent 一样无缝接续，请遵守以下极简规范：
 
-1. **开始工作 / 接手时**：先调用 MCP 工具 \`sync_context\`（传入当前项目路径），读取项目共享记忆、未读交接消息、Git 未提交改动以及另一个 Agent 最近的增量对话记录。
-2. **关键决策与进度变更时**：调用 \`update_memory\` 更新 \`project\`、\`decisions\` 或 \`tasks\`。
-3. **完成阶段性工作 / 需要交接时**：调用 \`send_handoff\` 留下一条简明交接记录（做了什么、改了哪些文件、下一步建议），方便用户切到另一个 Agent 时直接接上。
+1. **开始工作 / 切回继续对话前（防遗漏）**：即使用户没有主动说“开始同步”，每当新开任务、用户切换回来继续提问、或准备修改代码前，都请先调用一次 MCP 工具 \`sync_context\`（传入当前项目路径），检查并拉取项目共享记忆、未读交接消息、Git 未提交改动以及另一个 Agent 的最新增量对话。
+2. **同步到新信息时必须先告知用户**：如果 \`sync_context\` 拉取到了另一端 Agent 的新增对话或交接进展，**正式回答的第一句话必须先明确告诉用户**（例如：“我已先同步了来自另一端 Agent 的最新信息，下面基于最新进度为你继续：”），然后再继续回答用户的问题。
+3. **关键决策与进度变更时**：调用 \`update_memory\` 更新 \`project\`、\`decisions\` 或 \`tasks\`。
+4. **完成阶段性工作 / 需要交接时**：调用 \`send_handoff\` 留下一条简明交接记录（做了什么、改了哪些文件、下一步建议），方便用户切到另一个 Agent 时直接接上。
 ${AGENTS_MD_END}`;
 
 export class WorkspaceStore {
@@ -115,6 +116,16 @@ export class WorkspaceStore {
         title TEXT NOT NULL,
         synced_at TEXT NOT NULL,
         PRIMARY KEY (project_id, source_agent, source_session_id, target_agent)
+      );
+
+      CREATE TABLE IF NOT EXISTS session_cursors (
+        project_id TEXT NOT NULL,
+        reader_agent TEXT NOT NULL,
+        peer_agent TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        last_turn_index INTEGER NOT NULL DEFAULT -1,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, reader_agent, peer_agent, session_id)
       );
     `);
   }
@@ -392,6 +403,48 @@ export class WorkspaceStore {
       .run(projectId, readerAgent, peerAgent, lastSessionId, lastTurnIndex, now);
   }
 
+  getSessionCursor(
+    projectId: string,
+    readerAgent: AgentKind,
+    peerAgent: AgentKind,
+    sessionId: string,
+  ): number {
+    const row = this.db
+      .prepare(
+        `SELECT last_turn_index FROM session_cursors
+         WHERE project_id = ? AND reader_agent = ? AND peer_agent = ? AND session_id = ?`,
+      )
+      .get(projectId, readerAgent, peerAgent, sessionId) as { last_turn_index?: number } | undefined;
+    if (row && typeof row.last_turn_index === 'number') {
+      return row.last_turn_index;
+    }
+    const legacy = this.getCursor(projectId, readerAgent, peerAgent);
+    if (legacy && legacy.lastSessionId === sessionId) {
+      return legacy.lastTurnIndex;
+    }
+    return -1;
+  }
+
+  saveSessionCursor(
+    projectId: string,
+    readerAgent: AgentKind,
+    peerAgent: AgentKind,
+    sessionId: string,
+    lastTurnIndex: number,
+  ): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO session_cursors (project_id, reader_agent, peer_agent, session_id, last_turn_index, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(project_id, reader_agent, peer_agent, session_id)
+         DO UPDATE SET last_turn_index = excluded.last_turn_index,
+                       updated_at = excluded.updated_at`,
+      )
+      .run(projectId, readerAgent, peerAgent, sessionId, lastTurnIndex, now);
+    this.saveCursor(projectId, readerAgent, peerAgent, sessionId, lastTurnIndex);
+  }
+
   // --- Handoff Messages ---
 
   addHandoffMessage(input: {
@@ -567,7 +620,41 @@ export class WorkspaceStore {
          LIMIT 1`,
       )
       .get(projectId, antigravityConversationId) as { source_session_id?: string } | undefined;
-    return row?.source_session_id || null;
+    if (row?.source_session_id) return row.source_session_id;
+
+    // Also check if this Antigravity session was previously pushed to Codex
+    const rev = this.db
+      .prepare(
+        `SELECT target_conversation_id FROM synced_conversations
+         WHERE project_id = ? AND source_agent = 'antigravity' AND target_agent = 'codex' AND source_session_id = ?
+         LIMIT 1`,
+      )
+      .get(projectId, antigravityConversationId) as { target_conversation_id?: string } | undefined;
+    return rev?.target_conversation_id || null;
+  }
+
+  /**
+   * Returns true if this session has already been synced (either as the source
+   * or as a mirror target created by Agent Bridge). Used to prevent echo loops
+   * and avoid recreating windows the user intentionally deleted.
+   */
+  isConversationKnownSynced(
+    projectId: string,
+    agent: AgentKind,
+    sessionId: string,
+  ): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM synced_conversations
+         WHERE project_id = ?
+           AND (
+             (source_agent = ? AND source_session_id = ?)
+             OR (target_agent = ? AND target_conversation_id = ?)
+           )
+         LIMIT 1`,
+      )
+      .get(projectId, agent, sessionId, agent, sessionId);
+    return Boolean(row);
   }
 
   recordSyncedConversation(input: {
