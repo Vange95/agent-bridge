@@ -65,11 +65,22 @@ export function listAntigravityRegisteredProjects(): Array<{
 export function ensureAntigravityProjectRegistered(
   rootPath: string,
   name: string,
-): { id: string; created: boolean; filePath: string } {
+): { id: string; created: boolean; renamed?: boolean; filePath: string } {
   const normalized = resolve(rootPath);
   const existing = listAntigravityRegisteredProjects().find((p) => p.rootPath === normalized);
   if (existing) {
-    return { id: existing.id, created: false, filePath: existing.filePath };
+    const trimmedName = (name || '').trim();
+    if (trimmedName && existing.name !== trimmedName) {
+      try {
+        const parsed = JSON.parse(readFileSync(existing.filePath, 'utf8')) as AgyProjectFile;
+        parsed.name = trimmedName;
+        writeFileSync(existing.filePath, JSON.stringify(parsed, null, 2), 'utf8');
+        return { id: existing.id, created: false, renamed: true, filePath: existing.filePath };
+      } catch {
+        // keep existing if update fails
+      }
+    }
+    return { id: existing.id, created: false, renamed: false, filePath: existing.filePath };
   }
 
   const dir = getAntigravityProjectsDir();

@@ -10,6 +10,7 @@ import {
   checkAntigravityRuntimeHealth,
   cleanupBrokenGlobalSkill,
   createCodexStandbyThread,
+  discoverCodexProjectNames,
   drainPendingAntigravitySyncs,
   ensureAntigravityProjectRegistered,
   formatConversationDigest,
@@ -416,9 +417,16 @@ async function handleApi(
       if (!rootPath) {
         return sendJson(res, 400, { error: '缺少项目路径 rootPath' });
       }
+      const normalizedRoot = resolve(rootPath);
+      const codexCustomName = discoverCodexProjectNames().get(normalizedRoot);
+      const requestedName = typeof body.name === 'string' ? body.name.trim() : '';
+      const resolvedName =
+        codexCustomName && (!requestedName || requestedName === normalizedRoot.split('/').pop())
+          ? codexCustomName
+          : requestedName || codexCustomName || undefined;
       const record = store.upsertProject({
-        rootPath,
-        name: typeof body.name === 'string' ? body.name : undefined,
+        rootPath: normalizedRoot,
+        name: resolvedName,
         enabled: typeof body.enabled === 'boolean' ? body.enabled : true,
         autoSync: typeof body.autoSync === 'boolean' ? body.autoSync : undefined,
         syncMode: body.syncMode === 'full' ? 'full' : body.syncMode === 'summary' ? 'summary' : undefined,
@@ -464,8 +472,10 @@ async function handleApi(
       const syncAll = body.syncAll === true;
       const mode = body.mode === 'full' ? 'full' : body.mode === 'summary' ? 'summary' : undefined;
 
+      const codexCustomName = discoverCodexProjectNames().get(rootPath);
       const project = store.upsertProject({
         rootPath,
+        name: codexCustomName,
         enabled: true,
         autoSync: true,
         syncMode: mode,

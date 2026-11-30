@@ -41,6 +41,35 @@ export async function checkAntigravityRuntimeHealth(
   }
 }
 
+export async function updateAntigravityConversationTitle(
+  conversationId: string,
+  title: string,
+  creds: AntigravityRuntimeCredentials,
+): Promise<boolean> {
+  if (!conversationId || !title || !creds.lsAddress || !creds.csrfToken) return false;
+  try {
+    const res = await fetch(
+      `http://${creds.lsAddress}/product.v1.ConversationService/UpdateConversation`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': creds.csrfToken,
+        },
+        body: JSON.stringify({
+          conversationId,
+          annotations: { title },
+        }),
+        signal: AbortSignal.timeout(10000),
+      },
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function pushCodexSessionToAntigravity(
   store: WorkspaceStore,
   project: SyncedProjectRecord,
@@ -53,7 +82,7 @@ export async function pushCodexSessionToAntigravity(
     throw new Error('未检测到运行中的 Antigravity Conversations API 连接');
   }
 
-  const title = `[Codex] ${sess.title.slice(0, 52)}`;
+  const title = `[Codex] ${sess.title.slice(0, 60)}`;
   const promptText =
     `[Agent Bridge 绑定] 项目「${project.name}」(${project.rootPath}) | Codex 会话：${sess.title} (session_id: ${sess.id}，默认粒度: ${effectiveMode})。\n` +
     `请先不要调用任何工具，也不要读取任何文件，只用一句话礼貌询问我：“已关联 Codex 对话「${sess.title.slice(0, 36)}」，是否开始同步信息？回复「开始同步」后我将拉取上下文并继续工作。”\n` +
@@ -87,6 +116,8 @@ export async function pushCodexSessionToAntigravity(
   const data = (await apiRes.json()) as { conversation?: { id?: string } };
   const conversationId = data.conversation?.id || '';
   if (conversationId) {
+    // Explicitly lock annotations.title so Antigravity sidebar displays the exact Codex thread name
+    await updateAntigravityConversationTitle(conversationId, title, creds);
     store.recordSyncedConversation({
       projectId: project.id,
       sourceAgent: 'codex',

@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -123,17 +123,101 @@ export function discoverAntigravityConversations(): ConversationInfo[] {
   }
 }
 
+/**
+ * Reads user-defined Codex project display names from ~/.codex/.codex-global-state.json
+ * (both `local-projects` and legacy `electron-workspace-root-labels` entries).
+ */
+export function discoverCodexProjectNames(): Map<string, string> {
+  const result = new Map<string, string>();
+  const statePath = join(getCodexHome(), '.codex-global-state.json');
+  if (!existsSync(statePath)) return result;
+
+  try {
+    const parsed = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+
+    // 1. Legacy/fallback workspace root labels
+    for (const [key, val] of Object.entries(parsed)) {
+      if (!key.includes('electron-workspace-root-labels') || !val || typeof val !== 'object') {
+        continue;
+      }
+      for (const [rawPath, rawLabel] of Object.entries(val as Record<string, unknown>)) {
+        if (typeof rawLabel !== 'string' || !rawLabel.trim()) continue;
+        const normalized = normalizeProjectPath(rawPath);
+        if (normalized) {
+          result.set(normalized, rawLabel.trim());
+        }
+      }
+    }
+
+    // 2. Authoritative `local-projects` map (takes precedence)
+    const localProjects = parsed['local-projects'];
+    if (localProjects && typeof localProjects === 'object') {
+      for (const proj of Object.values(localProjects as Record<string, unknown>)) {
+        if (!proj || typeof proj !== 'object') continue;
+        const rec = proj as { name?: unknown; rootPaths?: unknown };
+        if (typeof rec.name !== 'string' || !rec.name.trim()) continue;
+        if (!Array.isArray(rec.rootPaths)) continue;
+        const displayName = rec.name.trim();
+        for (const rawPath of rec.rootPaths) {
+          if (typeof rawPath !== 'string') continue;
+          const normalized = normalizeProjectPath(rawPath);
+          if (normalized) {
+            result.set(normalized, displayName);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore malformed global state
+  }
+  return result;
+}
+
+function readCodexSessionIndexNames(): Map<string, string> {
+  const map = new Map<string, string>();
+  const idxPath = join(getCodexHome(), 'session_index.jsonl');
+  if (!existsSync(idxPath)) return map;
+
+  try {
+    const lines = readFileSync(idxPath, 'utf8').split('\n');
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const entry = JSON.parse(line) as { id?: unknown; thread_name?: unknown };
+        if (typeof entry.id === 'string' && typeof entry.thread_name === 'string' && entry.thread_name.trim()) {
+          map.set(entry.id, entry.thread_name.trim());
+        }
+      } catch {
+        // skip invalid line
+      }
+    }
+  } catch {
+    // ignore read failure
+  }
+  return map;
+}
+
 export function discoverCodexConversations(): ConversationInfo[] {
   const codexHome = getCodexHome();
   const dbPath = join(codexHome, 'state_5.sqlite');
   if (!existsSync(dbPath)) return [];
 
+  const sessionIndexNames = readCodexSessionIndexNames();
+
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
+    const cols = new Set(
+      (db.prepare('PRAGMA table_info(threads)').all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    const hasNameCol = cols.has('name');
+    const selectCols = hasNameCol
+      ? 'id, cwd, name, title, rollout_path, updated_at, updated_at_ms'
+      : 'id, cwd, title, rollout_path, updated_at, updated_at_ms';
+
     const rows = db
       .prepare(
-        `SELECT id, cwd, title, rollout_path, updated_at, updated_at_ms
+        `SELECT ${selectCols}
          FROM threads
          WHERE archived = 0
            AND cwd IS NOT NULL AND cwd <> ''
@@ -144,6 +228,7 @@ export function discoverCodexConversations(): ConversationInfo[] {
       .all() as Array<{
       id: string;
       cwd: string;
+      name?: string | null;
       title: string;
       rollout_path: string;
       updated_at: number;
@@ -155,10 +240,16 @@ export function discoverCodexConversations(): ConversationInfo[] {
       const projectPath = normalizeProjectPath(row.cwd);
       if (!projectPath) continue;
       const ts = row.updated_at_ms ?? (row.updated_at ? row.updated_at * 1000 : 0);
+      const preferredName =
+        (typeof row.name === 'string' && row.name.trim()) ||
+        sessionIndexNames.get(row.id) ||
+        '';
       results.push({
         id: row.id,
         agent: 'codex',
-        title: cleanTitle(row.title, `Codex 会话 ${row.id.slice(0, 8)}`),
+        title: preferredName
+          ? cleanTitle(preferredName, `Codex 会话 ${row.id.slice(0, 8)}`)
+          : cleanTitle(row.title, `Codex 会话 ${row.id.slice(0, 8)}`),
         projectPath,
         updatedAt: toIsoTime(ts),
         sourcePath: row.rollout_path || '',
@@ -181,6 +272,7 @@ export function discoverAllProjects(
 ): DiscoveredProject[] {
   const agyConversations = discoverAntigravityConversations();
   const codexConversations = discoverCodexConversations();
+  const codexProjectNames = discoverCodexProjectNames();
 
   const syncedByPath = new Map<string, SyncedProjectRecord>();
   for (const rec of syncedRecords) {
@@ -194,9 +286,15 @@ export function discoverAllProjects(
     let item = projectMap.get(normalized);
     if (!item) {
       const syncConfig = syncedByPath.get(normalized) ?? null;
+      const base = basename(normalized) || normalized;
+      const codexName = codexProjectNames.get(normalized);
+      const displayName =
+        codexName && (!syncConfig?.name || syncConfig.name === base)
+          ? codexName
+          : syncConfig?.name || codexName || base;
       item = {
         rootPath: normalized,
-        name: syncConfig?.name || basename(normalized) || normalized,
+        name: displayName,
         existsOnDisk: existsSync(normalized),
         agents: {
           antigravity: {
