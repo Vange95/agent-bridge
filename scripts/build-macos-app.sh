@@ -47,8 +47,8 @@ swiftc -O \
 
 cp "$ROOT_DIR/macos/Info.plist" "$CONTENTS_DIR/Info.plist"
 
-echo "==> Generating AppIcon.icns from logo.jpg..."
-LOGO_SRC="$ROOT_DIR/packages/web/public/logo.jpg"
+echo "==> Generating AppIcon.icns from macos/app-icon.jpg..."
+LOGO_SRC="$ROOT_DIR/macos/app-icon.jpg"
 if [[ -f "$LOGO_SRC" ]]; then
   PNG_1024="$RELEASE_DIR/logo_1024.png"
   PNG_512="$RELEASE_DIR/logo_512.png"
