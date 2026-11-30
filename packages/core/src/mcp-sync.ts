@@ -6,9 +6,14 @@ import { getAppDataDir } from './store.js';
 import type { AgentKind, McpDiffItem, McpServerDefinition } from './types.js';
 
 export const BRIDGE_MCP_NAME = 'shared-agent-workspace';
+export const BRIDGE_HOOK_NAME = 'agent-bridge-runtime';
 
 export function getAntigravityMcpConfigPath(): string {
   return process.env.ANTIGRAVITY_MCP_CONFIG || join(homedir(), '.gemini', 'config', 'mcp_config.json');
+}
+
+export function getAntigravityHooksConfigPath(): string {
+  return process.env.ANTIGRAVITY_HOOKS_CONFIG || join(homedir(), '.gemini', 'config', 'hooks.json');
 }
 
 export function getCodexConfigPath(): string {
@@ -363,4 +368,96 @@ export function syncBusinessMcpServer(name: string, from: AgentKind, to: AgentKi
     throw new Error(`在 ${from} 配置中未找到 MCP 服务: ${name}`);
   }
   return to === 'antigravity' ? upsertAntigravityMcpServer(def) : upsertCodexMcpServer(def);
+}
+
+// --- Antigravity Lifecycle Hook (~/.gemini/config/hooks.json) ---
+
+function buildRuntimeHookCommand(hookScriptPath: string): string {
+  const nodeBin = process.execPath.replace(/"/g, '\\"');
+  const script = hookScriptPath.replace(/"/g, '\\"');
+  return `"${nodeBin}" --no-warnings "${script}"`;
+}
+
+export function isAntigravityRuntimeHookConfigured(): boolean {
+  const filePath = getAntigravityHooksConfigPath();
+  if (!existsSync(filePath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+    const entry = parsed[BRIDGE_HOOK_NAME] as { enabled?: boolean } | undefined;
+    return Boolean(entry && entry.enabled !== false);
+  } catch {
+    return false;
+  }
+}
+
+export function upsertAntigravityRuntimeHook(hookScriptPath: string): {
+  configPath: string;
+  backupPath: string | null;
+  updated: boolean;
+} {
+  const filePath = getAntigravityHooksConfigPath();
+  mkdirSync(dirname(filePath), { recursive: true });
+
+  let root: Record<string, unknown> = {};
+  if (existsSync(filePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        root = parsed as Record<string, unknown>;
+      }
+    } catch {
+      root = {};
+    }
+  }
+
+  const command = buildRuntimeHookCommand(hookScriptPath);
+  const desired = {
+    enabled: true,
+    SessionStart: [
+      {
+        type: 'command',
+        command,
+        timeout: 5,
+      },
+    ],
+    PreInvocation: [
+      {
+        type: 'command',
+        command,
+        timeout: 5,
+      },
+    ],
+  };
+
+  if (JSON.stringify(root[BRIDGE_HOOK_NAME]) === JSON.stringify(desired)) {
+    return { configPath: filePath, backupPath: null, updated: false };
+  }
+
+  const backupPath = createBackup(filePath, 'antigravity-hooks.json');
+  root[BRIDGE_HOOK_NAME] = desired;
+  writeFileSync(filePath, `${JSON.stringify(root, null, 2)}\n`, 'utf8');
+  return { configPath: filePath, backupPath, updated: true };
+}
+
+export function removeAntigravityRuntimeHook(): {
+  configPath: string;
+  backupPath: string | null;
+  removed: boolean;
+} {
+  const filePath = getAntigravityHooksConfigPath();
+  if (!existsSync(filePath)) {
+    return { configPath: filePath, backupPath: null, removed: false };
+  }
+  try {
+    const root = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+    if (!(BRIDGE_HOOK_NAME in root)) {
+      return { configPath: filePath, backupPath: null, removed: false };
+    }
+    const backupPath = createBackup(filePath, 'antigravity-hooks.json');
+    delete root[BRIDGE_HOOK_NAME];
+    writeFileSync(filePath, `${JSON.stringify(root, null, 2)}\n`, 'utf8');
+    return { configPath: filePath, backupPath, removed: true };
+  } catch {
+    return { configPath: filePath, backupPath: null, removed: false };
+  }
 }

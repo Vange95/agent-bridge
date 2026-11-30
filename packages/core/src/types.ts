@@ -187,3 +187,18 @@ export interface ProjectSkillsSummary {
   sharedDir: string;
   items: ProjectSkillItem[];
 }
+
+export interface AntigravityRuntimeCredentials {
+  lsAddress: string;
+  csrfToken: string;
+}
+
+export interface PendingAntigravitySyncItem {
+  projectId: string;
+  sourceSessionId: string;
+  syncMode: SyncMode;
+  status: 'pending' | 'failed';
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}

@@ -5,6 +5,7 @@ export * from './discovery.js';
 export * from './transcripts.js';
 export * from './store.js';
 export * from './client-projects.js';
+export * from './antigravity-client.js';
 export * from './codex-client.js';
 export * from './mcp-sync.js';
 export * from './skill-sync.js';

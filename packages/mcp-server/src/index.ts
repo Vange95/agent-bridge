@@ -3,9 +3,12 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   buildSyncContextPacket,
+  drainPendingAntigravitySyncs,
   formatConversationDigest,
   getConversationsForProject,
+  getEnvAntigravityRuntime,
   getPeerAgent,
+  notifyBridgeServerRuntime,
   parseConversationFile,
   WorkspaceStore,
   writeHandoffSnapshot,
@@ -232,7 +235,21 @@ server.tool(
   },
 );
 
+async function syncAntigravityRuntimeIfAvailable(): Promise<void> {
+  const creds = getEnvAntigravityRuntime();
+  if (!creds) return;
+  try {
+    const notified = await notifyBridgeServerRuntime(creds, { timeoutMs: 1200 });
+    if (!notified.registered && store.listPendingAntigravitySyncs().length > 0) {
+      await drainPendingAntigravitySyncs(store, creds);
+    }
+  } catch {
+    // Best-effort runtime bridge; never disrupt MCP stdio protocol
+  }
+}
+
 async function main() {
+  void syncAntigravityRuntimeIfAvailable();
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

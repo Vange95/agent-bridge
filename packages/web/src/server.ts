@@ -7,29 +7,37 @@ import {
   BRIDGE_MCP_NAME,
   buildBridgeServerDef,
   buildSyncContextPacket,
+  checkAntigravityRuntimeHealth,
   cleanupBrokenGlobalSkill,
   createCodexStandbyThread,
+  drainPendingAntigravitySyncs,
   ensureAntigravityProjectRegistered,
   formatConversationDigest,
   getConversationsForProject,
+  getEnvAntigravityRuntime,
   getFullDiscoveryView,
   getGitStatus,
   getGlobalSkillsStatus,
   getMcpIntegrationStatus,
+  isAntigravityRuntimeHookConfigured,
   linkProjectSkillToShared,
   parseConversationFile,
+  pushCodexSessionToAntigravity,
   queueMessageToCodexThread,
   removeAntigravityMcpServer,
+  removeAntigravityRuntimeHook,
   removeCodexMcpServer,
   scanProjectSkills,
   syncBusinessMcpServer,
   syncGlobalSkill,
   unlinkGlobalSkill,
   upsertAntigravityMcpServer,
+  upsertAntigravityRuntimeHook,
   upsertCodexMcpServer,
   WorkspaceStore,
   writeHandoffSnapshot,
   type AgentKind,
+  type AntigravityRuntimeCredentials,
   type ConversationInfo,
   type SkillSyncMode,
   type SyncedProjectRecord,
@@ -40,6 +48,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const PUBLIC_DIR = resolve(__dirname, '..', 'public');
 const MCP_SERVER_ENTRY = resolve(__dirname, '..', '..', 'mcp-server', 'dist', 'index.js');
+const AGY_HOOK_ENTRY = resolve(__dirname, '..', '..', 'mcp-server', 'dist', 'agy-hook.js');
 
 const PORT = Number(process.env.PORT || 3847);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -57,61 +66,42 @@ interface ProjectPollerBaseline {
 const pollerBaselines = new Map<string, ProjectPollerBaseline>();
 let pollerRunning = false;
 
-async function pushCodexSessionToAntigravity(
-  project: SyncedProjectRecord,
-  agyProjectId: string,
-  sess: ConversationInfo,
-  effectiveMode: SyncMode,
-): Promise<{ sourceSessionId: string; conversationId: string; title: string }> {
-  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
-  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-  if (!lsAddr || !csrf) {
-    throw new Error('未检测到运行中的 Antigravity Conversations API 环境变量');
-  }
+// In-memory Antigravity Conversations API runtime registered by Antigravity hook / MCP server
+let dynamicAgyRuntime: (AntigravityRuntimeCredentials & { connectedAt: string }) | null = null;
 
-  const title = `[Codex] ${sess.title.slice(0, 52)}`;
-  const promptText =
-    `[Agent Bridge 绑定] 项目「${project.name}」(${project.rootPath}) | Codex 会话：${sess.title} (session_id: ${sess.id}，默认粒度: ${effectiveMode})。\n` +
-    `请先不要调用任何工具，也不要读取任何文件，只用一句话礼貌询问我：“已关联 Codex 对话「${sess.title.slice(0, 36)}」，是否开始同步信息？回复「开始同步」后我将拉取上下文并继续工作。”\n` +
-    `等我后续回复“开始同步”或类似确认时，你再调用 MCP 工具 read_peer_conversations(project="${project.rootPath}", session_id="${sess.id}", mode="${effectiveMode}") 和 sync_context(project="${project.rootPath}") 正式拉取记录并继续。`;
-
-  const apiRes = await fetch(
-    `http://${lsAddr}/product.v1.ConversationService/CreateConversation`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'x-antigravity-csrf-token': csrf,
+function getActiveAntigravityRuntime(): {
+  creds: AntigravityRuntimeCredentials;
+  source: 'env' | 'hook';
+} | null {
+  const envCreds = getEnvAntigravityRuntime();
+  if (envCreds) return { creds: envCreds, source: 'env' };
+  if (dynamicAgyRuntime) {
+    return {
+      creds: {
+        lsAddress: dynamicAgyRuntime.lsAddress,
+        csrfToken: dynamicAgyRuntime.csrfToken,
       },
-      body: JSON.stringify({
-        projectId: agyProjectId,
-        title,
-        model: 'flash_lite',
-        tags: ['agent-bridge'],
-        prompt: [{ text: promptText }],
-      }),
-    },
+      source: 'hook',
+    };
+  }
+  return null;
+}
+
+function clearDynamicAntigravityRuntime(): void {
+  dynamicAgyRuntime = null;
+}
+
+function isLikelyRuntimeDisconnectError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('fetch failed') ||
+    msg.includes('ECONNREFUSED') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('401') ||
+    msg.includes('403') ||
+    msg.includes('timeout') ||
+    msg.includes('aborted')
   );
-
-  if (!apiRes.ok) {
-    const errText = await apiRes.text();
-    throw new Error(`Antigravity 创建对话失败 (${apiRes.status}): ${errText.slice(0, 200)}`);
-  }
-
-  const data = (await apiRes.json()) as { conversation?: { id?: string } };
-  const conversationId = data.conversation?.id || '';
-  if (conversationId) {
-    store.recordSyncedConversation({
-      projectId: project.id,
-      sourceAgent: 'codex',
-      sourceSessionId: sess.id,
-      targetAgent: 'antigravity',
-      targetConversationId: conversationId,
-      title,
-    });
-  }
-  return { sourceSessionId: sess.id, conversationId, title };
 }
 
 async function pushAgySessionToCodex(
@@ -196,7 +186,18 @@ async function runNewWindowPollerTick(): Promise<void> {
     }
 
     const nowMs = Date.now();
-    const canPushAgy = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
+    let activeRuntime = getActiveAntigravityRuntime();
+
+    // Drain any queued Codex -> Antigravity syncs whenever the runtime channel is live
+    if (activeRuntime && store.listPendingAntigravitySyncs().length > 0) {
+      const healthy = await checkAntigravityRuntimeHealth(activeRuntime.creds);
+      if (healthy) {
+        await drainPendingAntigravitySyncs(store, activeRuntime.creds);
+      } else if (activeRuntime.source === 'hook') {
+        clearDynamicAntigravityRuntime();
+        activeRuntime = null;
+      }
+    }
 
     for (const project of enabledProjects) {
       let baseline = pollerBaselines.get(project.id);
@@ -206,29 +207,54 @@ async function runNewWindowPollerTick(): Promise<void> {
         continue;
       }
 
-      // 1. Codex new windows -> Antigravity standby windows
-      if (canPushAgy) {
-        const codexSessions = getConversationsForProject(project.rootPath, 'codex');
-        for (const sess of codexSessions) {
-          if (baseline.initialCodexIds.has(sess.id)) continue;
-          if (store.isConversationKnownSynced(project.id, 'codex', sess.id)) continue;
-          if (sess.title.trim().startsWith('[Antigravity]')) continue;
-          const updatedMs = Date.parse(sess.updatedAt);
-          if (Number.isFinite(updatedMs) && nowMs - updatedMs < NEW_WINDOW_DEBOUNCE_MS) continue;
+      // 1. Codex new windows -> Antigravity standby windows (or queue if offline)
+      const codexSessions = getConversationsForProject(project.rootPath, 'codex');
+      for (const sess of codexSessions) {
+        if (baseline.initialCodexIds.has(sess.id)) continue;
+        if (store.isConversationKnownSynced(project.id, 'codex', sess.id)) continue;
+        if (sess.title.trim().startsWith('[Antigravity]')) continue;
+        const updatedMs = Date.parse(sess.updatedAt);
+        if (Number.isFinite(updatedMs) && nowMs - updatedMs < NEW_WINDOW_DEBOUNCE_MS) continue;
 
-          try {
-            const reg = ensureAntigravityProjectRegistered(project.rootPath, project.name);
-            const pushed = await pushCodexSessionToAntigravity(project, reg.id, sess, project.syncMode);
-            if (pushed.conversationId) {
-              store.logActivity(
-                project.id,
-                'system',
-                'auto_synced_to_antigravity',
-                `后台轮询检测到 Codex 新窗口，已在 Antigravity 创建待机窗口「${pushed.title.slice(0, 36)}」`,
-              );
+        if (!activeRuntime) {
+          store.enqueuePendingAntigravitySync({
+            projectId: project.id,
+            sourceSessionId: sess.id,
+            syncMode: project.syncMode,
+          });
+          continue;
+        }
+
+        try {
+          const reg = ensureAntigravityProjectRegistered(project.rootPath, project.name);
+          const pushed = await pushCodexSessionToAntigravity(
+            store,
+            project,
+            reg.id,
+            sess,
+            project.syncMode,
+            activeRuntime.creds,
+          );
+          if (pushed.conversationId) {
+            store.logActivity(
+              project.id,
+              'system',
+              'auto_synced_to_antigravity',
+              `后台轮询检测到 Codex 新窗口，已在 Antigravity 创建待机窗口「${pushed.title.slice(0, 36)}」`,
+            );
+          }
+        } catch (err) {
+          console.error('[poller] Codex -> Antigravity failed:', err instanceof Error ? err.message : err);
+          if (isLikelyRuntimeDisconnectError(err)) {
+            if (activeRuntime.source === 'hook') {
+              clearDynamicAntigravityRuntime();
+              activeRuntime = null;
             }
-          } catch (err) {
-            console.error('[poller] Codex -> Antigravity failed:', err instanceof Error ? err.message : err);
+            store.enqueuePendingAntigravitySync({
+              projectId: project.id,
+              sourceSessionId: sess.id,
+              syncMode: project.syncMode,
+            });
           }
         }
       }
@@ -315,10 +341,56 @@ async function handleApi(
   const pathname = url.pathname;
 
   try {
+    // 0. Antigravity runtime channel status & registration
+    if (method === 'GET' && pathname === '/api/antigravity/status') {
+      let active = getActiveAntigravityRuntime();
+      let connected = false;
+      if (active) {
+        connected = await checkAntigravityRuntimeHealth(active.creds);
+        if (!connected && active.source === 'hook') {
+          clearDynamicAntigravityRuntime();
+          active = null;
+        }
+      }
+      const pendingItems = store.listPendingAntigravitySyncs();
+      return sendJson(res, 200, {
+        connected,
+        source: connected && active ? active.source : 'none',
+        hookConfigured: isAntigravityRuntimeHookConfigured(),
+        pendingCount: pendingItems.length,
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/antigravity/register-runtime') {
+      const body = await readJsonBody(req);
+      const lsAddress = String(body.lsAddress || '').trim();
+      const csrfToken = String(body.csrfToken || '').trim();
+      if (!lsAddress || !csrfToken) {
+        return sendJson(res, 400, { error: '缺少 lsAddress 或 csrfToken' });
+      }
+      const creds: AntigravityRuntimeCredentials = { lsAddress, csrfToken };
+      const healthy = await checkAntigravityRuntimeHealth(creds);
+      if (!healthy) {
+        return sendJson(res, 400, { error: 'Antigravity Conversations API 校验失败' });
+      }
+      dynamicAgyRuntime = {
+        ...creds,
+        connectedAt: new Date().toISOString(),
+      };
+      const drained = await drainPendingAntigravitySyncs(store, creds);
+      return sendJson(res, 200, {
+        ok: true,
+        connected: true,
+        drainedCount: drained.created.length,
+        failedCount: drained.failed.length,
+      });
+    }
+
     // 1. Discover all projects across Antigravity + Codex + registered DB
     if (method === 'GET' && pathname === '/api/projects') {
       const projects = getFullDiscoveryView(store).map((p) => {
         const syncedList = p.syncConfig ? store.listSyncedConversations(p.syncConfig.id) : [];
+        const pendingList = p.syncConfig ? store.listPendingAntigravitySyncs(p.syncConfig.id) : [];
         const syncedCodexSet = new Set<string>();
         const syncedAgySet = new Set<string>();
         for (const s of syncedList) {
@@ -331,6 +403,7 @@ async function handleApi(
           ...p,
           syncedCodexIds: Array.from(syncedCodexSet),
           syncedAgyIds: Array.from(syncedAgySet),
+          pendingCodexIds: pendingList.map((item) => item.sourceSessionId),
         };
       });
       return sendJson(res, 200, { projects });
@@ -391,14 +464,6 @@ async function handleApi(
       const syncAll = body.syncAll === true;
       const mode = body.mode === 'full' ? 'full' : body.mode === 'summary' ? 'summary' : undefined;
 
-      const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
-      const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-      if (!lsAddr || !csrf) {
-        return sendJson(res, 503, {
-          error: '未检测到运行中的 Antigravity Conversations API 环境变量，请从 Antigravity 内启动 Agent Bridge 服务或手动在 Antigravity 内调用 sync_context。',
-        });
-      }
-
       const project = store.upsertProject({
         rootPath,
         enabled: true,
@@ -431,34 +496,122 @@ async function handleApi(
           ok: true,
           projectId: reg.id,
           createdCount: 0,
+          queuedCount: 0,
           skippedCount: codexSessions.length,
           created: [],
           message: '没有需要同步的 Codex 对话（可能均已同步过）。',
         });
       }
 
-      const created: Array<{ sourceSessionId: string; conversationId: string; title: string }> = [];
       const effectiveMode = mode ?? project.syncMode;
+      let activeRuntime = getActiveAntigravityRuntime();
 
-      for (const sess of targets) {
-        const pushed = await pushCodexSessionToAntigravity(project, reg.id, sess, effectiveMode);
-        if (pushed.conversationId) {
-          created.push(pushed);
+      // If no live runtime channel yet, ensure hook is installed and queue persistently
+      if (!activeRuntime) {
+        if (existsSync(AGY_HOOK_ENTRY)) {
+          try {
+            upsertAntigravityRuntimeHook(AGY_HOOK_ENTRY);
+          } catch {
+            // ignore hook setup failure
+          }
+        }
+        for (const sess of targets) {
+          store.enqueuePendingAntigravitySync({
+            projectId: project.id,
+            sourceSessionId: sess.id,
+            syncMode: effectiveMode,
+          });
+        }
+        store.logActivity(
+          project.id,
+          'system',
+          'queued_to_antigravity',
+          `Antigravity 实时通道待连接，已将 ${targets.length} 个 Codex 对话加入待推送队列（在 Antigravity 内发任意消息或新开对话即自动推送）`,
+        );
+        return sendJson(res, 200, {
+          ok: true,
+          queued: true,
+          projectId: reg.id,
+          createdCount: 0,
+          queuedCount: targets.length,
+          created: [],
+          title: targets[targets.length - 1]?.title || project.name,
+          message: `已将 ${targets.length} 个聊天框加入待推送队列。在 Antigravity 任意对话中发送一条消息或新开对话后，将自动建立连接并推送到左侧。`,
+        });
+      }
+
+      const created: Array<{ sourceSessionId: string; conversationId: string; title: string }> = [];
+      const queuedFallback: string[] = [];
+
+      for (let i = 0; i < targets.length; i++) {
+        const sess = targets[i];
+        if (!activeRuntime) {
+          store.enqueuePendingAntigravitySync({
+            projectId: project.id,
+            sourceSessionId: sess.id,
+            syncMode: effectiveMode,
+          });
+          queuedFallback.push(sess.id);
+          continue;
+        }
+        try {
+          const pushed = await pushCodexSessionToAntigravity(
+            store,
+            project,
+            reg.id,
+            sess,
+            effectiveMode,
+            activeRuntime.creds,
+          );
+          if (pushed.conversationId) {
+            created.push(pushed);
+          }
+        } catch (err) {
+          if (isLikelyRuntimeDisconnectError(err)) {
+            if (activeRuntime.source === 'hook') {
+              clearDynamicAntigravityRuntime();
+            }
+            activeRuntime = null;
+            store.enqueuePendingAntigravitySync({
+              projectId: project.id,
+              sourceSessionId: sess.id,
+              syncMode: effectiveMode,
+            });
+            queuedFallback.push(sess.id);
+          } else {
+            throw err;
+          }
         }
       }
 
-      store.logActivity(
-        project.id,
-        'system',
-        'pushed_to_antigravity',
-        `已在 Antigravity 创建 ${created.length} 个待同步接力对话（懒加载模式）`,
-      );
+      if (created.length > 0) {
+        store.logActivity(
+          project.id,
+          'system',
+          'pushed_to_antigravity',
+          `已在 Antigravity 创建 ${created.length} 个待同步接力对话（懒加载模式）`,
+        );
+      }
+      if (queuedFallback.length > 0) {
+        store.logActivity(
+          project.id,
+          'system',
+          'queued_to_antigravity',
+          `Antigravity 通道已断开，剩余 ${queuedFallback.length} 个 Codex 对话已转入待推送队列`,
+        );
+      }
       return sendJson(res, 200, {
         ok: true,
+        queued: queuedFallback.length > 0 && created.length === 0,
         projectId: reg.id,
         createdCount: created.length,
+        queuedCount: queuedFallback.length,
         created,
         title: created[created.length - 1]?.title || project.name,
+        message:
+          queuedFallback.length > 0
+            ? `已同步 ${created.length} 个，其余 ${queuedFallback.length} 个已加入待推送队列（Antigravity 活跃后自动推送）`
+            : undefined,
       });
     }
 
@@ -563,6 +716,9 @@ async function handleApi(
       const messages = syncConfig ? store.listHandoffMessages(syncConfig.id, { limit: 30 }) : [];
       const activities = syncConfig ? store.listActivities(syncConfig.id, 30) : [];
       const syncedConversations = syncConfig ? store.listSyncedConversations(syncConfig.id) : [];
+      const pendingAntigravitySyncs = syncConfig
+        ? store.listPendingAntigravitySyncs(syncConfig.id)
+        : [];
       const projectSkills = existsSync(normalized)
         ? scanProjectSkills(normalized)
         : { rootPath: normalized, sharedDir: join(normalized, '.agents', 'skills'), items: [] };
@@ -577,6 +733,7 @@ async function handleApi(
         messages,
         activities,
         syncedConversations,
+        pendingAntigravitySyncs,
         projectSkills,
       });
     }
@@ -674,12 +831,26 @@ async function handleApi(
           agent === 'antigravity'
             ? upsertAntigravityMcpServer(def)
             : upsertCodexMcpServer(def);
+        if (agent === 'antigravity' && existsSync(AGY_HOOK_ENTRY)) {
+          try {
+            upsertAntigravityRuntimeHook(AGY_HOOK_ENTRY);
+          } catch {
+            // non-fatal
+          }
+        }
         return sendJson(res, 200, { action, agent, ...result });
       } else {
         const result =
           agent === 'antigravity'
             ? removeAntigravityMcpServer(BRIDGE_MCP_NAME)
             : removeCodexMcpServer(BRIDGE_MCP_NAME);
+        if (agent === 'antigravity') {
+          try {
+            removeAntigravityRuntimeHook();
+          } catch {
+            // non-fatal
+          }
+        }
         return sendJson(res, 200, { action, agent, ...result });
       }
     }
@@ -772,6 +943,15 @@ const server = createServer((req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`Agent Bridge Web UI running at http://${HOST}:${PORT}`);
+  // Auto-install Antigravity lifecycle hook when Antigravity bridge is configured
+  try {
+    const mcpStatus = getMcpIntegrationStatus();
+    if (mcpStatus.antigravity.bridgeConfigured && existsSync(AGY_HOOK_ENTRY)) {
+      upsertAntigravityRuntimeHook(AGY_HOOK_ENTRY);
+    }
+  } catch {
+    // non-fatal
+  }
   // Initialize baseline immediately so pre-existing windows are never retroactively pushed
   void runNewWindowPollerTick();
   setInterval(() => {

@@ -24,6 +24,7 @@
         <button id="btnViewProjects" class="nav-pill active">项目同步</button>
         <button id="btnViewMcp" class="nav-pill">MCP 接入与同步</button>
         <button id="btnViewSkills" class="nav-pill">Skills 共享</button>
+        <button id="btnViewGuide" class="nav-pill">使用说明</button>
       </nav>
 
       <div class="topbar-actions">
@@ -179,6 +180,85 @@
           </div>
           <div id="skillsDirSummary" class="skill-summary-bar"></div>
           <div id="globalSkillsTable"></div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Usage Guide View -->
+    <main id="viewGuide" class="mcp-view hidden">
+      <div class="mcp-container">
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>快速上手（4 步完成双端接力）</h2>
+              <p class="muted">让 Antigravity 与 Codex 在同一本地项目上共享记忆、交接记录与历史对话，切换工作不丢上下文。</p>
+            </div>
+          </div>
+          <div class="guide-steps">
+            <article class="guide-step-card">
+              <div class="guide-step-num">1</div>
+              <div>
+                <h3>接入桥梁 MCP</h3>
+                <p>打开顶部「<strong>MCP 接入与同步</strong>」，确认 Antigravity 与 Codex 均已开启桥梁配置（写入前会自动备份原配置），随后重启或新开会话即可生效。</p>
+              </div>
+            </article>
+            <article class="guide-step-card">
+              <div class="guide-step-num">2</div>
+              <div>
+                <h3>选择项目并开启同步</h3>
+                <p>在「<strong>项目同步</strong>」左侧选择目标项目（或点 <code>+ 添加</code> 手动导入目录），打开跨 Agent 同步开关，按需选择同步全部/最新聊天框或仅开启项目记忆。</p>
+              </div>
+            </article>
+            <article class="guide-step-card">
+              <div class="guide-step-num">3</div>
+              <div>
+                <h3>双端无缝接力工作</h3>
+                <p>日常在任一 Agent 开发，阶段性结束时沉淀记忆或交接；切到另一个 Agent 时会自动拉取共享记忆、未读交接与增量对话，无缝衔接进度。</p>
+              </div>
+            </article>
+            <article class="guide-step-card">
+              <div class="guide-step-num">4</div>
+              <div>
+                <h3>按需对齐 MCP 与 Skills</h3>
+                <p>在「<strong>MCP 接入与同步</strong>」与「<strong>Skills 共享</strong>」中可查看双端配置差异并一键同步；Skills 推荐使用<strong>软链接</strong>模式，改一处双端实时生效。</p>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>功能速查</h2>
+            </div>
+          </div>
+          <div class="guide-feature-grid">
+            <div class="guide-feature-card">
+              <h3>项目同步</h3>
+              <p>查看双端原生对话（支持精简摘要 / 完整原文）、编辑项目共享记忆（<code>.shared-agent/</code>），并可展开卡片按需勾选单个聊天框进行同步。</p>
+            </div>
+            <div class="guide-feature-card">
+              <h3>MCP 接入与同步</h3>
+              <p>管理桥梁 MCP 开关，自动对比两端业务 MCP 差异并一键补齐。所有配置修改前都会备份至 <code>~/.shared-agent-workspace/backups/</code>。</p>
+            </div>
+            <div class="guide-feature-card">
+              <h3>Skills 共享</h3>
+              <p>扫描并去重双端全局 Skills，识别版本差异与失效软链，支持软链接共享或独立复制，覆盖前自动备份至 <code>backups/skills/</code>。</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>使用提示与数据安全</h2>
+            </div>
+          </div>
+          <ul class="guide-tips">
+            <li><strong>不改动项目源码：</strong>移除同步登记只会清理同步配置、游标和活动日志，不会删除你的原始项目文件或 <code>.shared-agent/</code> 下的共享记忆。</li>
+            <li><strong>自动脱敏：</strong>跨 Agent 同步对话内容时，会自动识别并对常见 API Key、Token 等敏感凭证进行脱敏处理。</li>
+            <li><strong>窗口与快捷键：</strong>关闭窗口后后台服务仍常驻顶部菜单栏；支持 <code>⌘K</code> 搜索项目、<code>⌘R</code> 刷新页面、<code>⌘W</code> 隐藏窗口、<code>⌘Q</code> 退出应用。</li>
+          </ul>
         </section>
       </div>
     </main>

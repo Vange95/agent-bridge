@@ -8,6 +8,7 @@ import type {
   ActivityLog,
   AgentKind,
   HandoffMessage,
+  PendingAntigravitySyncItem,
   ProjectMemoryFiles,
   SyncCursor,
   SyncedProjectRecord,
@@ -126,6 +127,17 @@ export class WorkspaceStore {
         last_turn_index INTEGER NOT NULL DEFAULT -1,
         updated_at TEXT NOT NULL,
         PRIMARY KEY (project_id, reader_agent, peer_agent, session_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS pending_antigravity_syncs (
+        project_id TEXT NOT NULL,
+        source_session_id TEXT NOT NULL,
+        sync_mode TEXT NOT NULL DEFAULT 'full',
+        status TEXT NOT NULL DEFAULT 'pending',
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, source_session_id)
       );
     `);
   }
@@ -256,6 +268,9 @@ export class WorkspaceStore {
     if (!existing) return false;
     this.db.prepare('DELETE FROM projects WHERE id = ?').run(id);
     this.db.prepare('DELETE FROM sync_cursors WHERE project_id = ?').run(id);
+    this.db.prepare('DELETE FROM session_cursors WHERE project_id = ?').run(id);
+    this.db.prepare('DELETE FROM synced_conversations WHERE project_id = ?').run(id);
+    this.db.prepare('DELETE FROM pending_antigravity_syncs WHERE project_id = ?').run(id);
     this.db.prepare('DELETE FROM handoff_messages WHERE project_id = ?').run(id);
     this.db.prepare('DELETE FROM activity_logs WHERE project_id = ?').run(id);
     return true;
@@ -685,6 +700,73 @@ export class WorkspaceStore {
         input.title,
         now,
       );
+  }
+
+  // --- Pending Antigravity Sync Queue (for offline / standalone app sync) ---
+
+  enqueuePendingAntigravitySync(input: {
+    projectId: string;
+    sourceSessionId: string;
+    syncMode: SyncMode;
+  }): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO pending_antigravity_syncs
+         (project_id, source_session_id, sync_mode, status, last_error, created_at, updated_at)
+         VALUES (?, ?, ?, 'pending', NULL, ?, ?)
+         ON CONFLICT(project_id, source_session_id)
+         DO UPDATE SET sync_mode = excluded.sync_mode,
+                       status = 'pending',
+                       last_error = NULL,
+                       updated_at = excluded.updated_at`,
+      )
+      .run(input.projectId, input.sourceSessionId, input.syncMode, now, now);
+  }
+
+  listPendingAntigravitySyncs(projectId?: string): PendingAntigravitySyncItem[] {
+    const rows = projectId
+      ? (this.db
+          .prepare(
+            'SELECT * FROM pending_antigravity_syncs WHERE project_id = ? ORDER BY created_at ASC',
+          )
+          .all(projectId) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM pending_antigravity_syncs ORDER BY created_at ASC')
+          .all() as Array<Record<string, unknown>>);
+
+    return rows.map((r) => ({
+      projectId: String(r.project_id),
+      sourceSessionId: String(r.source_session_id),
+      syncMode: r.sync_mode === 'summary' ? 'summary' : 'full',
+      status: r.status === 'failed' ? 'failed' : 'pending',
+      lastError: r.last_error ? String(r.last_error) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  markPendingAntigravitySyncError(
+    projectId: string,
+    sourceSessionId: string,
+    error: string,
+  ): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE pending_antigravity_syncs
+         SET status = 'failed', last_error = ?, updated_at = ?
+         WHERE project_id = ? AND source_session_id = ?`,
+      )
+      .run(redactSecrets(error).slice(0, 500), now, projectId, sourceSessionId);
+  }
+
+  removePendingAntigravitySync(projectId: string, sourceSessionId: string): void {
+    this.db
+      .prepare(
+        'DELETE FROM pending_antigravity_syncs WHERE project_id = ? AND source_session_id = ?',
+      )
+      .run(projectId, sourceSessionId);
   }
 }
 

@@ -11,6 +11,7 @@ const state = {
   previewMode: 'full',
   conversationData: null,
   mcpStatus: null,
+  agyRuntime: null,
   skillsStatus: null,
   skillSyncMode: 'symlink',
   expandedPaths: new Set(),
@@ -56,6 +57,11 @@ function showToast(msg) {
 
 async function copyText(text, label) {
   try {
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.copyText) {
+      window.webkit.messageHandlers.copyText.postMessage(String(text));
+      showToast(`已复制${label}`);
+      return;
+    }
     await navigator.clipboard.writeText(text);
     showToast(`已复制${label}`);
   } catch {
@@ -89,14 +95,16 @@ document.getElementById('btnThemeToggle').addEventListener('click', () => {
 });
 
 async function loadAll() {
-  const [projRes, mcpRes, skillsRes] = await Promise.all([
+  const [projRes, mcpRes, skillsRes, agyRuntimeRes] = await Promise.all([
     api('/api/projects'),
     api('/api/mcp/status'),
     api('/api/skills/status').catch(() => null),
+    api('/api/antigravity/status').catch(() => null),
   ]);
   state.projects = projRes.projects || [];
   state.mcpStatus = mcpRes;
   state.skillsStatus = skillsRes;
+  state.agyRuntime = agyRuntimeRes;
   renderBridgePills();
 
   // Auto-select first project if none selected yet
@@ -125,8 +133,27 @@ function renderBridgePills() {
   }
   const agyOk = m.antigravity.bridgeConfigured;
   const codexOk = m.codex.bridgeConfigured;
+  const rt = state.agyRuntime;
+  let agyPillClass = agyOk ? 'ok' : 'warn';
+  let agyPillText = agyOk ? 'Antigravity 已接入' : 'Antigravity 未配置';
+  let agyPillTitle = 'Antigravity MCP 配置状态';
+  if (agyOk && rt) {
+    if (rt.connected) {
+      agyPillClass = 'ok';
+      agyPillText = 'Antigravity 实时通道已连接';
+      agyPillTitle = `已连接 Antigravity Conversations API（来源：${rt.source}），可直接实时推送聊天框`;
+    } else if (rt.pendingCount > 0) {
+      agyPillClass = 'warn';
+      agyPillText = `Antigravity 待推送 (${rt.pendingCount})`;
+      agyPillTitle = '已有待推送队列；在 Antigravity 任意对话中发送一条消息或新开对话即可自动连接并推送';
+    } else {
+      agyPillClass = 'ok';
+      agyPillText = 'Antigravity 已接入';
+      agyPillTitle = 'MCP 与自动连接 Hook 已配置；在 Antigravity 活跃一次即自动激活实时推送通道';
+    }
+  }
   container.innerHTML = `
-    <span class="pill ${agyOk ? 'ok' : 'warn'}" title="Antigravity MCP 配置状态"><span class="dot"></span>Antigravity ${agyOk ? '已接入' : '未配置'}</span>
+    <span class="pill ${agyPillClass}" title="${esc(agyPillTitle)}"><span class="dot"></span>${esc(agyPillText)}</span>
     <span class="pill ${codexOk ? 'ok' : 'warn'}" title="Codex MCP 配置状态"><span class="dot"></span>Codex ${codexOk ? '已接入' : '未配置'}</span>
   `;
 }
@@ -164,6 +191,7 @@ function renderProjectList() {
       const codexConvs = p.agents.codex.conversations || [];
       const isExpanded = state.expandedPaths.has(p.rootPath);
       const syncedSet = new Set(p.syncedCodexIds || []);
+      const pendingSet = new Set(p.pendingCodexIds || []);
       const checkedSet = state.checkedSessions.get(p.rootPath) || new Set();
 
       const subThreadsHtml =
@@ -172,12 +200,13 @@ function renderProjectList() {
               ${codexConvs
                 .map((c) => {
                   const synced = syncedSet.has(c.id);
+                  const queued = !synced && pendingSet.has(c.id);
                   const checked = checkedSet.has(c.id);
                   return `
                     <label class="sub-thread-row" title="${esc(c.title)}">
                       <input type="checkbox" class="sub-thread-chk" data-path="${esc(p.rootPath)}" data-sid="${esc(c.id)}" ${checked ? 'checked' : ''} />
                       <span class="sub-thread-title">${esc(c.title)}</span>
-                      ${synced ? `<span class="badge badge-sync">已同步</span>` : ''}
+                      ${synced ? `<span class="badge badge-sync">已同步</span>` : queued ? `<span class="badge badge-warn">待推送</span>` : ''}
                     </label>
                   `;
                 })
@@ -271,7 +300,11 @@ function renderProjectList() {
           body: JSON.stringify({ rootPath, sessionIds: Array.from(set) }),
         });
         state.checkedSessions.delete(rootPath);
-        showToast(`已同步 ${res.createdCount} 个聊天框到 Antigravity（待机模式，不消耗多余 Token）`);
+        if (res.queued) {
+          showToast(res.message || `已将 ${res.queuedCount} 个聊天框加入待推送队列`);
+        } else {
+          showToast(res.message || `已同步 ${res.createdCount} 个聊天框到 Antigravity（待机模式，不消耗多余 Token）`);
+        }
         await loadAll();
       } catch (err) {
         showToast(err.message);
@@ -474,8 +507,10 @@ function renderDetailPane() {
           mode: syncMode,
         }),
       });
-      if (res.createdCount > 0) {
-        showToast(`已成功同步 ${res.createdCount} 个 Codex 对话到 Antigravity`);
+      if (res.queued) {
+        showToast(res.message || `已将 ${res.queuedCount} 个聊天框加入待推送队列`);
+      } else if (res.createdCount > 0) {
+        showToast(res.message || `已成功同步 ${res.createdCount} 个 Codex 对话到 Antigravity`);
       } else {
         showToast(res.message || '所有对话均已同步');
       }
@@ -531,7 +566,14 @@ function renderDetailPane() {
     }
   };
 
-  document.getElementById('chkEnabled').addEventListener('change', () => saveSyncSettings());
+  document.getElementById('chkEnabled').addEventListener('change', (e) => {
+    const nextEnabled = e.target.checked;
+    if (nextEnabled && pendingCodexCount > 0 && projMeta) {
+      openSyncChoiceModal(projMeta, pendingCodexCount);
+      return;
+    }
+    saveSyncSettings();
+  });
   document.getElementById('chkAutoSync').addEventListener('change', () => saveSyncSettings());
   pane.querySelectorAll('.mode-btn').forEach((btn) => {
     btn.addEventListener('click', () => saveSyncSettings(btn.getAttribute('data-mode')));
@@ -571,6 +613,7 @@ function renderTabBody(d) {
     }
     const syncedCodexIds = new Set();
     const syncedAgyIds = new Set();
+    const pendingCodexIds = new Set((d.pendingAntigravitySyncs || []).map((x) => x.sourceSessionId));
     for (const s of d.syncedConversations || []) {
       if (s.sourceAgent === 'codex') syncedCodexIds.add(s.sourceSessionId);
       if (s.targetAgent === 'codex') syncedCodexIds.add(s.targetConversationId);
@@ -583,12 +626,13 @@ function renderTabBody(d) {
         const isSynced =
           (c.agent === 'codex' && syncedCodexIds.has(c.id)) ||
           (c.agent === 'antigravity' && syncedAgyIds.has(c.id));
+        const isQueued = !isSynced && c.agent === 'codex' && pendingCodexIds.has(c.id);
         return `
           <div class="conv-item ${active ? 'active' : ''}" data-conv-id="${esc(c.id)}" data-conv-agent="${esc(c.agent)}">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;gap:6px;">
               <div style="display:flex;align-items:center;gap:5px;">
                 <span class="badge ${c.agent === 'antigravity' ? 'badge-agy' : 'badge-codex'}">${c.agent === 'antigravity' ? 'Antigravity' : 'Codex'}</span>
-                ${isSynced ? `<span class="badge badge-sync">已同步</span>` : ''}
+                ${isSynced ? `<span class="badge badge-sync">已同步</span>` : isQueued ? `<span class="badge badge-warn">待推送</span>` : ''}
               </div>
               <span class="time-label">${fmtRelativeTime(c.updatedAt)}</span>
             </div>
@@ -822,7 +866,11 @@ function bindTabEvents(d) {
           mode: state.previewMode,
         }),
       });
-      showToast(`已推送到 Antigravity：${res.title}`);
+      if (res.queued) {
+        showToast(res.message || '已加入待推送队列，在 Antigravity 内活跃一次即自动推送');
+      } else {
+        showToast(res.message || `已推送到 Antigravity：${res.title}`);
+      }
       await loadAll();
     } catch (err) {
       showToast(err.message);
@@ -1307,9 +1355,11 @@ function switchMainView(view) {
   document.getElementById('viewProjects').classList.toggle('hidden', view !== 'projects');
   document.getElementById('viewMcp').classList.toggle('hidden', view !== 'mcp');
   document.getElementById('viewSkills').classList.toggle('hidden', view !== 'skills');
+  document.getElementById('viewGuide').classList.toggle('hidden', view !== 'guide');
   document.getElementById('btnViewProjects').classList.toggle('active', view === 'projects');
   document.getElementById('btnViewMcp').classList.toggle('active', view === 'mcp');
   document.getElementById('btnViewSkills').classList.toggle('active', view === 'skills');
+  document.getElementById('btnViewGuide').classList.toggle('active', view === 'guide');
   if (view === 'mcp') renderMcpView();
   if (view === 'skills') renderSkillsView();
 }
@@ -1317,6 +1367,7 @@ function switchMainView(view) {
 document.getElementById('btnViewProjects').addEventListener('click', () => switchMainView('projects'));
 document.getElementById('btnViewMcp').addEventListener('click', () => switchMainView('mcp'));
 document.getElementById('btnViewSkills').addEventListener('click', () => switchMainView('skills'));
+document.getElementById('btnViewGuide').addEventListener('click', () => switchMainView('guide'));
 
 document.querySelectorAll('[data-skill-mode]').forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -1357,15 +1408,22 @@ const syncChoiceModal = document.getElementById('syncChoiceModal');
 function openSyncChoiceModal(proj, pendingCount) {
   state.pendingSyncProject = proj;
   document.getElementById('syncChoiceTitle').textContent = `同步「${proj.name}」到 Antigravity`;
+  const rtHint =
+    state.agyRuntime && !state.agyRuntime.connected
+      ? '（当前 Antigravity 实时通道尚未激活：所选聊天框会先进入待推送队列，在 Antigravity 任意对话中发一句话或新开对话后即自动推送。）'
+      : '';
   document.getElementById('syncChoiceDesc').textContent =
-    `检测到该项目在 Codex 下有 ${pendingCount} 个未同步的聊天框。请选择本次同步方式：`;
+    `检测到该项目在 Codex 下有 ${pendingCount} 个未同步的聊天框。请选择本次同步方式：${rtHint}`;
   syncChoiceModal.classList.remove('hidden');
 }
 
 function closeSyncChoiceModal(revertToggle = true) {
   syncChoiceModal.classList.add('hidden');
   state.pendingSyncProject = null;
-  if (revertToggle) renderProjectList();
+  if (revertToggle) {
+    renderProjectList();
+    renderDetailPane();
+  }
 }
 
 document.getElementById('btnCloseSyncModal').addEventListener('click', () => closeSyncChoiceModal(true));
@@ -1423,13 +1481,21 @@ async function runSyncChoice(kind) {
         method: 'POST',
         body: JSON.stringify({ rootPath: proj.rootPath, syncAll: true }),
       });
-      showToast(`已同步全部 ${res.createdCount} 个聊天框（待机模式，回复“开始同步”再拉取上下文）`);
+      if (res.queued) {
+        showToast(res.message || `已将 ${res.queuedCount} 个聊天框加入待推送队列`);
+      } else {
+        showToast(res.message || `已同步全部 ${res.createdCount} 个聊天框（待机模式，回复“开始同步”再拉取上下文）`);
+      }
     } else if (kind === 'latest') {
       const res = await api('/api/sync-to-antigravity', {
         method: 'POST',
         body: JSON.stringify({ rootPath: proj.rootPath }),
       });
-      showToast(`已同步最新聊天框到 Antigravity：${res.title}`);
+      if (res.queued) {
+        showToast(res.message || '已将最新聊天框加入待推送队列');
+      } else {
+        showToast(res.message || `已同步最新聊天框到 Antigravity：${res.title}`);
+      }
     } else {
       state.expandedPaths.add(proj.rootPath);
       showToast(`已开启「${proj.name}」共享，可展开列表勾选指定聊天框`);

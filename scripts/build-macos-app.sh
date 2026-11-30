@@ -10,6 +10,8 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Agent Bridge"
 RELEASE_DIR="$ROOT_DIR/release"
 APP_BUNDLE="$RELEASE_DIR/$APP_NAME.app"
+DMG_PATH="$RELEASE_DIR/$APP_NAME.dmg"
+DMG_STAGE_DIR="$RELEASE_DIR/.dmg-stage"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -17,13 +19,29 @@ APP_PAYLOAD_DIR="$RESOURCES_DIR/app"
 ICONSET_DIR="$RELEASE_DIR/AppIcon.iconset"
 
 INSTALL_TO_APPLICATIONS=false
-for arg in "$@"; do
-  case "$arg" in
+BUILD_DMG=false
+BUNDLE_NODE_BIN=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --install)
       INSTALL_TO_APPLICATIONS=true
+      shift
+      ;;
+    --dmg)
+      BUILD_DMG=true
+      shift
+      ;;
+    --node-bin)
+      if [[ $# -lt 2 ]]; then
+        echo "Missing path argument for --node-bin" >&2
+        exit 1
+      fi
+      BUNDLE_NODE_BIN="$2"
+      shift 2
       ;;
     *)
-      echo "Unknown option: $arg" >&2
+      echo "Unknown option: $1" >&2
       exit 1
       ;;
   esac
@@ -34,14 +52,15 @@ cd "$ROOT_DIR"
 npm run build
 
 echo "==> Preparing $APP_BUNDLE..."
-rm -rf "$APP_BUNDLE" "$ICONSET_DIR"
+rm -rf "$APP_BUNDLE" "$ICONSET_DIR" "$DMG_STAGE_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$APP_PAYLOAD_DIR/packages/core" "$APP_PAYLOAD_DIR/packages/mcp-server" "$APP_PAYLOAD_DIR/packages/web"
 
-echo "==> Compiling native macOS Menu Bar launcher..."
+echo "==> Compiling native macOS app (NSWindow + WKWebView + Menu Bar)..."
 mkdir -p /tmp/swift-module-cache
 swiftc -O \
   -module-cache-path /tmp/swift-module-cache \
   -framework Cocoa \
+  -framework WebKit \
   "$ROOT_DIR/macos/AgentBridgeMenuBar.swift" \
   -o "$MACOS_DIR/AgentBridge"
 
@@ -97,14 +116,41 @@ cp "$ROOT_DIR/packages/web/package.json" "$APP_PAYLOAD_DIR/packages/web/package.
 cp -R "$ROOT_DIR/packages/web/dist" "$APP_PAYLOAD_DIR/packages/web/dist"
 cp -R "$ROOT_DIR/packages/web/public" "$APP_PAYLOAD_DIR/packages/web/public"
 
+if [[ -n "$BUNDLE_NODE_BIN" ]]; then
+  if [[ ! -x "$BUNDLE_NODE_BIN" ]]; then
+    echo "Node binary not found or not executable: $BUNDLE_NODE_BIN" >&2
+    exit 1
+  fi
+  echo "==> Bundling standalone Node.js runtime from $BUNDLE_NODE_BIN..."
+  mkdir -p "$RESOURCES_DIR/runtime/bin"
+  cp "$BUNDLE_NODE_BIN" "$RESOURCES_DIR/runtime/bin/node"
+  chmod +x "$RESOURCES_DIR/runtime/bin/node"
+fi
+
 # Ad-hoc sign locally so macOS treats the bundle cleanly
 codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+
+if [[ "$BUILD_DMG" == "true" ]]; then
+  echo "==> Creating DMG image at $DMG_PATH..."
+  rm -f "$DMG_PATH"
+  mkdir -p "$DMG_STAGE_DIR"
+  cp -R "$APP_BUNDLE" "$DMG_STAGE_DIR/$APP_NAME.app"
+  ln -s /Applications "$DMG_STAGE_DIR/Applications"
+  hdiutil create \
+    -volname "$APP_NAME" \
+    -srcfolder "$DMG_STAGE_DIR" \
+    -ov \
+    -format UDZO \
+    "$DMG_PATH" >/dev/null
+  rm -rf "$DMG_STAGE_DIR"
+  echo "Done! DMG built at $DMG_PATH"
+fi
 
 if [[ "$INSTALL_TO_APPLICATIONS" == "true" ]]; then
   echo "==> Installing to /Applications/$APP_NAME.app..."
   rm -rf "/Applications/$APP_NAME.app"
   cp -R "$APP_BUNDLE" "/Applications/$APP_NAME.app"
   echo "Done! Installed at /Applications/$APP_NAME.app"
-else
+elif [[ "$BUILD_DMG" != "true" ]]; then
   echo "Done! Built at $APP_BUNDLE"
 fi
