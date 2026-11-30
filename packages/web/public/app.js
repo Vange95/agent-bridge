@@ -140,7 +140,7 @@ function renderBridgePills() {
   if (agyOk && rt) {
     if (rt.connected) {
       agyPillClass = 'ok';
-      agyPillText = 'Antigravity 实时通道已连接';
+      agyPillText = 'Antigravity 实时';
       agyPillTitle = `已连接 Antigravity Conversations API（来源：${rt.source}），可直接实时推送聊天框`;
     } else if (rt.pendingCount > 0) {
       agyPillClass = 'warn';
@@ -412,9 +412,9 @@ function renderDetailPane() {
     <div class="panel">
       <div class="panel-header">
         <div>
-          <h2>${esc(displayName)}</h2>
+          <h2 title="${esc(displayName)}">${esc(displayName)}</h2>
           <div class="path-row">
-            <span id="btnCopyPath" class="path-chip" title="点击复制路径">${esc(d.rootPath)}</span>
+            <span id="btnCopyPath" class="path-chip" title="点击复制路径：${esc(d.rootPath)}">${esc(d.rootPath)}</span>
             ${sc?.lastSyncedAt ? `<span class="muted">最近同步：${fmtRelativeTime(sc.lastSyncedAt)}</span>` : ''}
           </div>
         </div>
@@ -636,7 +636,7 @@ function renderTabBody(d) {
               </div>
               <span class="time-label">${fmtRelativeTime(c.updatedAt)}</span>
             </div>
-            <div class="conv-title">${esc(c.title)}</div>
+            <div class="conv-title" title="${esc(c.title)}">${esc(c.title)}</div>
           </div>
         `;
       })
@@ -1547,5 +1547,152 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+// Resizable sidebar with persistence & viewport clamping
+function initSidebarResizer() {
+  const layout = document.getElementById('viewProjects');
+  const resizer = document.getElementById('sidebarResizer');
+  if (!layout || !resizer) return;
+
+  const STORAGE_KEY = 'agent-bridge-sidebar-width';
+  const MIN_WIDTH = 280;
+  const MIN_DETAIL_WIDTH = 520;
+  const MAX_CAP = 580;
+
+  const clampWidth = (w) => {
+    const maxAllowed = Math.min(MAX_CAP, Math.max(MIN_WIDTH + 60, window.innerWidth - MIN_DETAIL_WIDTH));
+    return Math.round(Math.max(MIN_WIDTH, Math.min(maxAllowed, w)));
+  };
+
+  const applyWidth = (w, persist = false) => {
+    const clamped = clampWidth(w);
+    layout.style.setProperty('--sidebar-width', `${clamped}px`);
+    if (persist) {
+      localStorage.setItem(STORAGE_KEY, String(clamped));
+    }
+  };
+
+  const saved = Number(localStorage.getItem(STORAGE_KEY));
+  if (Number.isFinite(saved) && saved >= MIN_WIDTH) {
+    applyWidth(saved, false);
+  }
+
+  let dragging = false;
+
+  resizer.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    dragging = true;
+    document.body.classList.add('resizing-sidebar');
+    resizer.setPointerCapture?.(e.pointerId);
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    applyWidth(e.clientX, false);
+  });
+
+  const endDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    document.body.classList.remove('resizing-sidebar');
+    const current = parseInt(layout.style.getPropertyValue('--sidebar-width'), 10);
+    if (Number.isFinite(current)) {
+      localStorage.setItem(STORAGE_KEY, String(clampWidth(current)));
+    }
+  };
+
+  window.addEventListener('pointerup', endDrag);
+  window.addEventListener('pointercancel', endDrag);
+
+  resizer.addEventListener('dblclick', () => {
+    localStorage.removeItem(STORAGE_KEY);
+    layout.style.removeProperty('--sidebar-width');
+  });
+
+  window.addEventListener('resize', () => {
+    const savedNow = Number(localStorage.getItem(STORAGE_KEY));
+    if (Number.isFinite(savedNow) && savedNow >= MIN_WIDTH) {
+      applyWidth(savedNow, false);
+    }
+  });
+}
+
+// Instant floating hover tooltip (reliable in macOS WKWebView & desktop browsers)
+function initHoverTooltips() {
+  const tipEl = document.createElement('div');
+  tipEl.id = 'uiTooltip';
+  tipEl.className = 'ui-tooltip';
+  document.body.appendChild(tipEl);
+
+  let activeTarget = null;
+  let showTimer = null;
+
+  const hide = () => {
+    clearTimeout(showTimer);
+    showTimer = null;
+    activeTarget = null;
+    tipEl.classList.remove('visible');
+  };
+
+  const positionTooltip = (target) => {
+    const rect = target.getBoundingClientRect();
+    const pad = 10;
+    const tipRect = tipEl.getBoundingClientRect();
+    let left = rect.left + Math.min(rect.width / 2, 120) - tipRect.width / 2;
+    left = Math.max(pad, Math.min(window.innerWidth - tipRect.width - pad, left));
+
+    let top = rect.bottom + 8;
+    if (top + tipRect.height + pad > window.innerHeight) {
+      top = Math.max(pad, rect.top - tipRect.height - 8);
+    }
+    tipEl.style.left = `${Math.round(left)}px`;
+    tipEl.style.top = `${Math.round(top)}px`;
+  };
+
+  document.addEventListener('mouseover', (e) => {
+    if (document.body.classList.contains('resizing-sidebar')) return;
+    const el = e.target?.closest?.('[title], [data-tip]');
+    if (!el) {
+      if (activeTarget) hide();
+      return;
+    }
+    if (el === activeTarget) return;
+
+    // Move native title into data-tip to avoid double tooltips and ensure WKWebView displays it
+    const rawTitle = el.getAttribute('title');
+    if (rawTitle) {
+      el.setAttribute('data-tip', rawTitle);
+      el.removeAttribute('title');
+    }
+    const text = (el.getAttribute('data-tip') || '').trim();
+    if (!text) {
+      hide();
+      return;
+    }
+
+    hide();
+    activeTarget = el;
+    showTimer = setTimeout(() => {
+      if (activeTarget !== el || !document.contains(el)) return;
+      tipEl.textContent = text;
+      tipEl.classList.add('visible');
+      positionTooltip(el);
+    }, 200);
+  });
+
+  document.addEventListener('mouseout', (e) => {
+    if (!activeTarget) return;
+    const to = e.relatedTarget;
+    if (!to || !activeTarget.contains(to)) {
+      hide();
+    }
+  });
+
+  document.addEventListener('mousedown', hide, true);
+  document.addEventListener('scroll', hide, true);
+  window.addEventListener('blur', hide);
+}
+
 initTheme();
+initSidebarResizer();
+initHoverTooltips();
 loadAll().catch((err) => showToast(err.message));
