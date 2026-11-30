@@ -582,7 +582,6 @@ function renderTabBody(d) {
     if (state.conversationData && state.selectedConversation) {
       const cd = state.conversationData;
       const canPushToAgy = state.selectedConversation.agent === 'codex' && d.syncConfig?.enabled;
-      const canPushToCodex = state.selectedConversation.agent === 'antigravity' && d.syncConfig?.enabled;
       const alreadyOne = syncedCodexIds.has(state.selectedConversation.id);
       previewHtml = `
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:8px;flex-wrap:wrap;">
@@ -591,11 +590,6 @@ function renderTabBody(d) {
             ${
               canPushToAgy
                 ? `<button id="btnPushSingleToAgy" class="btn btn-sm ${alreadyOne ? 'btn-subtle' : 'btn-primary'}">${alreadyOne ? '重新推送到 Antigravity' : '推送此条到 Antigravity'}</button>`
-                : ''
-            }
-            ${
-              canPushToCodex
-                ? `<button id="btnPushSingleToCodex" class="btn btn-sm btn-primary">回流同步到 Codex</button>`
                 : ''
             }
             <div class="mode-segment">
@@ -753,32 +747,6 @@ function bindTabEvents(d) {
       showToast(err.message);
     } finally {
       if (btn) btn.disabled = false;
-    }
-  });
-
-  document.getElementById('btnPushSingleToCodex')?.addEventListener('click', async () => {
-    if (!state.selectedConversation) return;
-    const btn = document.getElementById('btnPushSingleToCodex');
-    btn.disabled = true;
-    btn.textContent = '回流中...';
-    try {
-      const res = await api('/api/sync-to-codex', {
-        method: 'POST',
-        body: JSON.stringify({
-          rootPath: d.rootPath,
-          sessionId: state.selectedConversation.id,
-          mode: state.previewMode,
-        }),
-      });
-      showToast(res.message || '已回流同步到 Codex');
-      await loadAll();
-    } catch (err) {
-      showToast(err.message);
-    } finally {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = '回流同步到 Codex';
-      }
     }
   });
 
