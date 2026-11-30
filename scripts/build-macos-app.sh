@@ -150,6 +150,8 @@ if [[ "$INSTALL_TO_APPLICATIONS" == "true" ]]; then
   echo "==> Installing to /Applications/$APP_NAME.app..."
   rm -rf "/Applications/$APP_NAME.app"
   cp -R "$APP_BUNDLE" "/Applications/$APP_NAME.app"
+  touch "/Applications/$APP_NAME.app"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/$APP_NAME.app" >/dev/null 2>&1 || true
   echo "Done! Installed at /Applications/$APP_NAME.app"
 elif [[ "$BUILD_DMG" != "true" ]]; then
   echo "Done! Built at $APP_BUNDLE"

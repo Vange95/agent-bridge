@@ -59,7 +59,32 @@ export function parseAntigravityTranscript(filePath: string): ConversationTurn[]
     }
   }
 
-  return turns;
+  return stripBridgeHandshakeTurns(turns);
+}
+
+const BRIDGE_HANDSHAKE_PREFIXES = ['[Agent Bridge 绑定]', '[Agent Bridge 回流]'];
+
+/**
+ * Removes synthetic Agent Bridge standby/re-sync handshake turns (the injected
+ * prompt plus the single immediate assistant acknowledgement) while preserving
+ * original turn indices so existing session cursors remain valid.
+ */
+export function stripBridgeHandshakeTurns(turns: ConversationTurn[]): ConversationTurn[] {
+  const result: ConversationTurn[] = [];
+  for (let i = 0; i < turns.length; i += 1) {
+    const turn = turns[i];
+    if (
+      turn.role === 'user' &&
+      BRIDGE_HANDSHAKE_PREFIXES.some((prefix) => turn.content.trimStart().startsWith(prefix))
+    ) {
+      if (i + 1 < turns.length && turns[i + 1].role === 'assistant') {
+        i += 1;
+      }
+      continue;
+    }
+    result.push(turn);
+  }
+  return result;
 }
 
 const CODEX_SYSTEM_PREFIXES = [
@@ -128,7 +153,7 @@ export function parseCodexRollout(filePath: string): ConversationTurn[] {
     });
   }
 
-  return turns;
+  return stripBridgeHandshakeTurns(turns);
 }
 
 export function parseConversationFile(agent: AgentKind, filePath: string): ConversationTurn[] {
