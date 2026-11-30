@@ -19,6 +19,14 @@ npm start
 
 启动后在浏览器打开：**http://127.0.0.1:3847**
 
+### macOS 一键封装（菜单栏应用）
+
+```bash
+npm run build:app
+```
+
+生成的应用位于 `release/Agent Bridge.app`（可拖入「应用程序」，或执行 `bash scripts/build-macos-app.sh --install` 直接安装到 `/Applications/Agent Bridge.app`）。双击即可在顶部菜单栏运行后台服务并自动打开控制台。
+
 ## 日常使用流程
 
 1. 打开浏览器控制台 `http://127.0.0.1:3847`，左侧会自动列出你本机 Antigravity 与 Codex 的所有项目。

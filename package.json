@@ -2,11 +2,15 @@
   "name": "shared-agent-workspace",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "workspaces": [
     "packages/*"
   ],
   "scripts": {
     "build": "npm run build --workspaces --if-present",
+    "build:app": "bash scripts/build-macos-app.sh",
     "start": "npm run start -w @shared-agent/web",
     "test": "npm run test --workspaces --if-present"
   }
