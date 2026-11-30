@@ -83,6 +83,25 @@
       </div>
     </div>
 
+    <!-- Remove Registration Confirm Modal -->
+    <div id="removeRegModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="removeRegTitle">确认移除同步登记</h3>
+          <button id="btnCloseRemoveModal" class="icon-btn" aria-label="关闭">✕</button>
+        </div>
+        <p id="removeRegDesc" class="muted" style="margin-bottom: 12px;"></p>
+        <div style="background: var(--bg-soft, rgba(255,255,255,0.04)); border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 16px; font-size: 13px; line-height: 1.6;">
+          <div><strong>将会清除：</strong>该项目的同步开关配置、增量同步游标、交接消息记录与活动日志。</div>
+          <div style="margin-top: 6px;"><strong>不会删除：</strong>你的原始项目文件夹，以及项目内 <code>.shared-agent/</code> 下的共享记忆文件。</div>
+        </div>
+        <div style="display: flex; justify-content: flex-end; gap: 8px;">
+          <button id="btnCancelRemoveReg" class="btn btn-sm btn-subtle">取消</button>
+          <button id="btnConfirmRemoveReg" class="btn btn-sm btn-danger">确认移除登记</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Main Projects View -->
     <main id="viewProjects" class="layout">
       <aside class="sidebar">

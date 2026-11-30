@@ -8,7 +8,7 @@ const state = {
   activeTab: 'conversations',
   activeMemorySection: 'project',
   selectedConversation: null,
-  previewMode: 'summary',
+  previewMode: 'full',
   conversationData: null,
   mcpStatus: null,
   expandedPaths: new Set(),
@@ -351,7 +351,7 @@ function renderDetailPane() {
   const sc = d.syncConfig;
   const enabled = Boolean(sc?.enabled);
   const autoSync = sc ? sc.autoSync : true;
-  const syncMode = sc ? sc.syncMode : 'summary';
+  const syncMode = sc ? sc.syncMode : 'full';
   const projMeta = state.projects.find((p) => p.rootPath === d.rootPath);
   const displayName = sc?.name || projMeta?.name || d.rootPath.split('/').pop();
 
@@ -381,8 +381,6 @@ function renderDetailPane() {
                 </button>`
               : ''
           }
-          ${enabled ? `<button id="btnOpenAgy" class="btn btn-sm btn-subtle" title="在 Antigravity 中打开该项目">打开项目</button>` : ''}
-          ${enabled ? `<button id="btnCopyPrompt" class="btn btn-sm btn-subtle" title="复制给另一个 Agent 的一键接力指令">复制接力指令</button>` : ''}
           ${enabled ? `<button id="btnSnapshot" class="btn btn-sm">刷新快照</button>` : ''}
           ${sc ? `<button id="btnRemoveReg" class="btn btn-sm btn-danger">移除登记</button>` : ''}
         </div>
@@ -469,24 +467,6 @@ function renderDetailPane() {
     }
   });
 
-  document.getElementById('btnOpenAgy')?.addEventListener('click', async () => {
-    try {
-      await api('/api/open-in-agent', {
-        method: 'POST',
-        body: JSON.stringify({ rootPath: d.rootPath, name: displayName }),
-      });
-      showToast('已注册并正在 Antigravity 中打开该项目');
-      await loadAll();
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  document.getElementById('btnCopyPrompt')?.addEventListener('click', () => {
-    const prompt = `请先调用 Agent Bridge 的 sync_context 工具（project: "${d.rootPath}"），同步上一个 Agent 的记忆、交接消息和对话记录，然后我们接着往下做。`;
-    copyText(prompt, '接力指令');
-  });
-
   const saveSyncSettings = async (overrideMode) => {
     const nextEnabled = document.getElementById('chkEnabled').checked;
     const nextAuto = document.getElementById('chkAutoSync').checked;
@@ -528,15 +508,8 @@ function renderDetailPane() {
     }
   });
 
-  document.getElementById('btnRemoveReg')?.addEventListener('click', async () => {
-    if (!confirm('仅移除同步登记，不会删除你的原始项目文件夹。确认移除吗？')) return;
-    try {
-      await api(`/api/projects/${encodeURIComponent(sc.id)}`, { method: 'DELETE' });
-      showToast('已移除同步登记');
-      await loadAll();
-    } catch (err) {
-      showToast(err.message);
-    }
+  document.getElementById('btnRemoveReg')?.addEventListener('click', () => {
+    openRemoveRegModal(sc, displayName);
   });
 
   pane.querySelectorAll('.tab').forEach((btn) => {
@@ -982,6 +955,42 @@ syncChoiceModal.addEventListener('click', (e) => {
   if (e.target === syncChoiceModal) closeSyncChoiceModal(true);
 });
 
+const removeRegModal = document.getElementById('removeRegModal');
+let pendingRemoveReg = null;
+
+function openRemoveRegModal(syncConfig, name) {
+  pendingRemoveReg = syncConfig;
+  document.getElementById('removeRegDesc').textContent = `确定要移除项目「${name}」在 Agent Bridge 中的同步登记吗？`;
+  removeRegModal.classList.remove('hidden');
+}
+
+function closeRemoveRegModal() {
+  removeRegModal.classList.add('hidden');
+  pendingRemoveReg = null;
+}
+
+document.getElementById('btnCloseRemoveModal').addEventListener('click', closeRemoveRegModal);
+document.getElementById('btnCancelRemoveReg').addEventListener('click', closeRemoveRegModal);
+removeRegModal.addEventListener('click', (e) => {
+  if (e.target === removeRegModal) closeRemoveRegModal();
+});
+document.getElementById('btnConfirmRemoveReg').addEventListener('click', async () => {
+  if (!pendingRemoveReg) return;
+  const targetId = pendingRemoveReg.id;
+  const btn = document.getElementById('btnConfirmRemoveReg');
+  btn.disabled = true;
+  try {
+    await api(`/api/projects/${encodeURIComponent(targetId)}`, { method: 'DELETE' });
+    closeRemoveRegModal();
+    showToast('已移除同步登记');
+    await loadAll();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 async function runSyncChoice(kind) {
   const proj = state.pendingSyncProject;
   if (!proj) return;
@@ -1032,7 +1041,7 @@ document.getElementById('btnAddManual').addEventListener('click', async () => {
   try {
     const res = await api('/api/projects/sync', {
       method: 'POST',
-      body: JSON.stringify({ rootPath, enabled: true, autoSync: true, syncMode: 'summary' }),
+      body: JSON.stringify({ rootPath, enabled: true, autoSync: true, syncMode: 'full' }),
     });
     input.value = '';
     closeModal();

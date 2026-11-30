@@ -63,7 +63,7 @@ export class WorkspaceStore {
         root_path TEXT NOT NULL UNIQUE,
         enabled INTEGER NOT NULL DEFAULT 1,
         auto_sync INTEGER NOT NULL DEFAULT 1,
-        sync_mode TEXT NOT NULL DEFAULT 'summary',
+        sync_mode TEXT NOT NULL DEFAULT 'full',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         last_synced_at TEXT
@@ -223,7 +223,7 @@ export class WorkspaceStore {
     const name = input.name?.trim() || basename(normalized) || normalized;
     const enabled = input.enabled ?? true;
     const autoSync = input.autoSync ?? true;
-    const syncMode = input.syncMode ?? 'summary';
+    const syncMode = input.syncMode ?? 'full';
 
     this.db
       .prepare(

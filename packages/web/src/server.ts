@@ -381,7 +381,7 @@ async function handleApi(
       const agent = url.searchParams.get('agent') as AgentKind | null;
       const projectPath = url.searchParams.get('path') || '';
       const sessionId = url.searchParams.get('sessionId') || '';
-      const mode = (url.searchParams.get('mode') === 'full' ? 'full' : 'summary') as SyncMode;
+      const mode = (url.searchParams.get('mode') === 'summary' ? 'summary' : 'full') as SyncMode;
 
       if (!agent || !projectPath || !sessionId) {
         return sendJson(res, 400, { error: '缺少 agent / path / sessionId 参数' });

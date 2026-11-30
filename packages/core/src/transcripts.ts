@@ -175,9 +175,9 @@ export function formatConversationDigest(
     };
   }
 
-  const maxTurns = options?.maxTurns ?? (mode === 'full' ? 40 : 20);
+  const maxTurns = options?.maxTurns ?? (mode === 'full' ? 200 : 20);
   const sliced = filtered.slice(-maxTurns);
-  const maxChars = options?.maxChars ?? (mode === 'full' ? 24000 : 6000);
+  const maxChars = options?.maxChars ?? (mode === 'full' ? 120000 : 6000);
 
   const lines: string[] = [];
   let charBudget = maxChars;
