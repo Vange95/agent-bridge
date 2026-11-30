@@ -1,4 +1,4 @@
-# Agent Bridge (Shared Agent Workspace)
+# Agent Bridge
 
 让 **Antigravity (Gemini)** 与 **Codex (GPT)** 在你指定的本地项目上共享项目记忆、交接记录、Skills、业务 MCP 配置以及原生历史对话，实现“底层两个 Agent，用起来像同一个 Agent”的丝滑单人接力体验。
 
