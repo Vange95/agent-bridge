@@ -378,12 +378,26 @@ async function handleApi(
         ...creds,
         connectedAt: new Date().toISOString(),
       };
-      const drained = await drainPendingAntigravitySyncs(store, creds);
+      if (body.wait === true) {
+        const drained = await drainPendingAntigravitySyncs(store, creds);
+        return sendJson(res, 200, {
+          ok: true,
+          connected: true,
+          drainedCount: drained.created.length,
+          failedCount: drained.failed.length,
+        });
+      }
+      const pendingCount = store.listPendingAntigravitySyncs().length;
+      if (pendingCount > 0) {
+        void drainPendingAntigravitySyncs(store, creds).catch(() => {
+          // errors are recorded per-item in pending_antigravity_syncs
+        });
+      }
       return sendJson(res, 200, {
         ok: true,
         connected: true,
-        drainedCount: drained.created.length,
-        failedCount: drained.failed.length,
+        pendingCount,
+        draining: pendingCount > 0,
       });
     }
 

@@ -28,7 +28,7 @@ async function main(): Promise<void> {
 
   const creds = getEnvAntigravityRuntime();
   if (creds) {
-    const notified = await notifyBridgeServerRuntime(creds, { timeoutMs: 1200 });
+    const notified = await notifyBridgeServerRuntime(creds, { timeoutMs: 2500 });
     if (!notified.registered) {
       let store: WorkspaceStore | null = null;
       try {

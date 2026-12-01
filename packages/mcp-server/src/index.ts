@@ -33,6 +33,7 @@ function textResult(text: string, isError = false) {
 }
 
 function requireEnabledProject(projectIdOrPath?: string) {
+  void syncAntigravityRuntimeIfAvailable();
   const target = projectIdOrPath?.trim() || process.cwd();
   const project = store.resolveProject(target);
   if (!project) {
@@ -59,6 +60,7 @@ server.tool(
   '列出用户已开启跨 Agent 同步的项目列表及同步配置（摘要/原文、自动同步状态）。',
   {},
   async () => {
+    void syncAntigravityRuntimeIfAvailable();
     const projects = store.listProjects(true);
     if (projects.length === 0) {
       return textResult(
@@ -235,11 +237,16 @@ server.tool(
   },
 );
 
+let lastRuntimeSyncAttemptMs = 0;
+
 async function syncAntigravityRuntimeIfAvailable(): Promise<void> {
   const creds = getEnvAntigravityRuntime();
   if (!creds) return;
+  const now = Date.now();
+  if (now - lastRuntimeSyncAttemptMs < 30_000) return;
+  lastRuntimeSyncAttemptMs = now;
   try {
-    const notified = await notifyBridgeServerRuntime(creds, { timeoutMs: 1200 });
+    const notified = await notifyBridgeServerRuntime(creds, { timeoutMs: 2500 });
     if (!notified.registered && store.listPendingAntigravitySyncs().length > 0) {
       await drainPendingAntigravitySyncs(store, creds);
     }
