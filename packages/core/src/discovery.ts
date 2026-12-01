@@ -124,53 +124,124 @@ export function discoverAntigravityConversations(): ConversationInfo[] {
 }
 
 /**
- * Reads user-defined Codex project display names from ~/.codex/.codex-global-state.json
+ * Reads Codex global state entries from ~/.codex/.codex-global-state.json (legacy)
+ * and ~/.codex/.codex-global-state.sqlite (current Codex Desktop store),
+ * with sqlite taking precedence over the legacy JSON file.
+ */
+function readCodexGlobalStateEntries(): Array<[string, unknown]> {
+  const codexHome = getCodexHome();
+  const entries = new Map<string, unknown>();
+
+  const jsonPath = join(codexHome, '.codex-global-state.json');
+  if (existsSync(jsonPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(jsonPath, 'utf8')) as Record<string, unknown>;
+      for (const [k, v] of Object.entries(parsed)) {
+        entries.set(k, v);
+      }
+    } catch {
+      // ignore malformed legacy global state
+    }
+  }
+
+  const sqlitePath = join(codexHome, '.codex-global-state.sqlite');
+  if (existsSync(sqlitePath)) {
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(sqlitePath, { readOnly: true });
+      const rows = db
+        .prepare(`SELECT key, value FROM settings WHERE scope = 'global'`)
+        .all() as Array<{ key: string; value: string }>;
+      for (const row of rows) {
+        try {
+          entries.set(row.key, JSON.parse(row.value));
+        } catch {
+          // ignore non-JSON setting values
+        }
+      }
+    } catch {
+      // ignore sqlite read errors
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return Array.from(entries.entries());
+}
+
+/**
+ * Reads user-defined Codex project display names from ~/.codex/.codex-global-state.sqlite
+ * and legacy ~/.codex/.codex-global-state.json
  * (both `local-projects` and legacy `electron-workspace-root-labels` entries).
  */
 export function discoverCodexProjectNames(): Map<string, string> {
   const result = new Map<string, string>();
-  const statePath = join(getCodexHome(), '.codex-global-state.json');
-  if (!existsSync(statePath)) return result;
+  const entries = readCodexGlobalStateEntries();
+  if (entries.length === 0) return result;
 
-  try {
-    const parsed = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
-
-    // 1. Legacy/fallback workspace root labels
-    for (const [key, val] of Object.entries(parsed)) {
-      if (!key.includes('electron-workspace-root-labels') || !val || typeof val !== 'object') {
-        continue;
+  // 1. Legacy/fallback workspace root labels
+  for (const [key, val] of entries) {
+    if (!key.includes('electron-workspace-root-labels') || !val || typeof val !== 'object') {
+      continue;
+    }
+    for (const [rawPath, rawLabel] of Object.entries(val as Record<string, unknown>)) {
+      if (typeof rawLabel !== 'string' || !rawLabel.trim()) continue;
+      const normalized = normalizeProjectPath(rawPath);
+      if (normalized) {
+        result.set(normalized, rawLabel.trim());
       }
-      for (const [rawPath, rawLabel] of Object.entries(val as Record<string, unknown>)) {
-        if (typeof rawLabel !== 'string' || !rawLabel.trim()) continue;
+    }
+  }
+
+  // 2. Authoritative `local-projects` map (takes precedence)
+  const localProjectsEntry = entries.find(([key]) => key === 'local-projects');
+  const localProjects = localProjectsEntry?.[1];
+  if (localProjects && typeof localProjects === 'object') {
+    for (const proj of Object.values(localProjects as Record<string, unknown>)) {
+      if (!proj || typeof proj !== 'object') continue;
+      const rec = proj as { name?: unknown; rootPaths?: unknown };
+      if (typeof rec.name !== 'string' || !rec.name.trim()) continue;
+      if (!Array.isArray(rec.rootPaths)) continue;
+      const displayName = rec.name.trim();
+      for (const rawPath of rec.rootPaths) {
+        if (typeof rawPath !== 'string') continue;
         const normalized = normalizeProjectPath(rawPath);
         if (normalized) {
-          result.set(normalized, rawLabel.trim());
+          result.set(normalized, displayName);
         }
       }
     }
-
-    // 2. Authoritative `local-projects` map (takes precedence)
-    const localProjects = parsed['local-projects'];
-    if (localProjects && typeof localProjects === 'object') {
-      for (const proj of Object.values(localProjects as Record<string, unknown>)) {
-        if (!proj || typeof proj !== 'object') continue;
-        const rec = proj as { name?: unknown; rootPaths?: unknown };
-        if (typeof rec.name !== 'string' || !rec.name.trim()) continue;
-        if (!Array.isArray(rec.rootPaths)) continue;
-        const displayName = rec.name.trim();
-        for (const rawPath of rec.rootPaths) {
-          if (typeof rawPath !== 'string') continue;
-          const normalized = normalizeProjectPath(rawPath);
-          if (normalized) {
-            result.set(normalized, displayName);
-          }
-        }
-      }
-    }
-  } catch {
-    // ignore malformed global state
   }
+
   return result;
+}
+
+/**
+ * Lists all project root paths registered in Codex's `local-projects` global state,
+ * so projects with 0 active threads still appear in Agent Bridge.
+ */
+export function listCodexRegisteredProjectPaths(): string[] {
+  const entries = readCodexGlobalStateEntries();
+  const paths = new Set<string>();
+  const localProjectsEntry = entries.find(([key]) => key === 'local-projects');
+  const localProjects = localProjectsEntry?.[1];
+  if (localProjects && typeof localProjects === 'object') {
+    for (const proj of Object.values(localProjects as Record<string, unknown>)) {
+      if (!proj || typeof proj !== 'object') continue;
+      const rec = proj as { rootPaths?: unknown };
+      if (!Array.isArray(rec.rootPaths)) continue;
+      for (const rawPath of rec.rootPaths) {
+        if (typeof rawPath !== 'string') continue;
+        const normalized = normalizeProjectPath(rawPath);
+        if (normalized) paths.add(normalized);
+      }
+    }
+  }
+  return Array.from(paths);
 }
 
 function readCodexSessionIndexNames(): Map<string, string> {
@@ -223,7 +294,7 @@ export function discoverCodexConversations(): ConversationInfo[] {
            AND cwd IS NOT NULL AND cwd <> ''
            AND (source IS NULL OR (source <> 'exec' AND source NOT LIKE '{%'))
          ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC
-         LIMIT 500`,
+         LIMIT 1000`,
       )
       .all() as Array<{
       id: string;
@@ -325,6 +396,11 @@ export function discoverAllProjects(
   for (const agyProj of listAntigravityRegisteredProjects()) {
     const proj = ensureProject(agyProj.rootPath);
     proj.agents.antigravity.detected = true;
+  }
+
+  for (const codexRoot of listCodexRegisteredProjectPaths()) {
+    const proj = ensureProject(codexRoot);
+    proj.agents.codex.detected = true;
   }
 
   for (const conv of agyConversations) {

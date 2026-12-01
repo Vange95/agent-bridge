@@ -158,25 +158,55 @@ function renderBridgePills() {
   `;
 }
 
+function getSearchTokens() {
+  return state.search
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function getMatchingConversationTitle(p, tokens) {
+  if (!tokens.length) return null;
+  const convs = [
+    ...(p.agents?.codex?.conversations || []),
+    ...(p.agents?.antigravity?.conversations || []),
+  ];
+  for (const c of convs) {
+    const title = (c.title || '').toLowerCase();
+    if (tokens.some((t) => title.includes(t))) {
+      return c.title;
+    }
+  }
+  return null;
+}
+
 function getFilteredProjects() {
-  const q = state.search.trim().toLowerCase();
+  const tokens = getSearchTokens();
   return state.projects.filter((p) => {
     if (state.filter === 'synced' && !(p.syncConfig && p.syncConfig.enabled)) return false;
     if (state.filter === 'antigravity' && !p.agents.antigravity.detected) return false;
     if (state.filter === 'codex' && !p.agents.codex.detected) return false;
-    if (q) {
-      const hay = `${p.name} ${p.rootPath}`.toLowerCase();
-      if (!hay.includes(q)) return false;
+    if (tokens.length > 0) {
+      const convTitles = [
+        ...(p.agents?.codex?.conversations || []).map((c) => c.title || ''),
+        ...(p.agents?.antigravity?.conversations || []).map((c) => c.title || ''),
+      ].join(' ');
+      const hay = `${p.name || ''} ${p.syncConfig?.name || ''} ${p.rootPath || ''} ${convTitles}`.toLowerCase();
+      if (!tokens.every((t) => hay.includes(t))) return false;
     }
     return true;
   });
 }
 
 function renderProjectList() {
+  const tokens = getSearchTokens();
   const filtered = getFilteredProjects();
   const syncedCount = state.projects.filter((p) => p.syncConfig?.enabled).length;
   document.getElementById('projectCount').textContent =
-    `共 ${state.projects.length} 个项目 · 已同步 ${syncedCount} 个`;
+    tokens.length > 0
+      ? `匹配 ${filtered.length} / ${state.projects.length} 个项目 · 已同步 ${syncedCount} 个`
+      : `共 ${state.projects.length} 个项目 · 已同步 ${syncedCount} 个`;
 
   const listEl = document.getElementById('projectList');
   if (filtered.length === 0) {
@@ -218,6 +248,8 @@ function renderProjectList() {
             </div>`
           : '';
 
+      const matchedConvTitle = tokens.length > 0 ? getMatchingConversationTitle(p, tokens) : null;
+
       return `
         <div class="project-item ${isSelected ? 'selected' : ''}" data-path="${esc(p.rootPath)}">
           <div class="project-item-top">
@@ -235,6 +267,7 @@ function renderProjectList() {
             </div>
           </div>
           <div class="project-path" title="${esc(p.rootPath)}">${esc(p.rootPath)}</div>
+          ${matchedConvTitle ? `<div class="project-path" style="color:var(--accent);opacity:0.9;" title="${esc(matchedConvTitle)}">命中对话：${esc(matchedConvTitle)}</div>` : ''}
           <div class="project-item-foot">
             <div class="badges">
               ${p.agents.antigravity.detected ? `<span class="badge badge-agy">AGY · ${p.agents.antigravity.conversationCount}</span>` : ''}
@@ -1384,6 +1417,15 @@ document.getElementById('btnRefreshAll').addEventListener('click', async () => {
 document.getElementById('searchInput').addEventListener('input', (e) => {
   state.search = e.target.value;
   renderProjectList();
+});
+
+document.getElementById('searchInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.search) {
+    e.preventDefault();
+    state.search = '';
+    e.target.value = '';
+    renderProjectList();
+  }
 });
 
 document.querySelectorAll('.chip').forEach((chip) => {
