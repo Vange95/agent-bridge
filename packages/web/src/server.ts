@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, watch } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,8 @@ import {
   drainPendingAntigravitySyncs,
   ensureAntigravityProjectRegistered,
   formatConversationDigest,
+  getAntigravityHome,
+  getCodexHome,
   getConversationsForProject,
   getEnvAntigravityRuntime,
   getFullDiscoveryView,
@@ -29,10 +31,12 @@ import {
   removeAntigravityMcpServer,
   removeAntigravityRuntimeHook,
   removeCodexMcpServer,
+  renameCodexThread,
   scanProjectSkills,
   syncBusinessMcpServer,
   syncGlobalSkill,
   unlinkGlobalSkill,
+  updateAntigravityConversationTitle,
   upsertAntigravityMcpServer,
   upsertAntigravityRuntimeHook,
   upsertAntigravitySidecar,
@@ -285,8 +289,182 @@ async function runNewWindowPollerTick(): Promise<void> {
         }
       }
     }
+
+    await syncRenamedConversations(enabledProjects, activeRuntime);
   } finally {
     pollerRunning = false;
+  }
+}
+
+let renameSyncRunning = false;
+let renameDebounceTimer: NodeJS.Timeout | null = null;
+
+function stripAgentPrefix(title: string): string {
+  return title.replace(/^\[(Codex|Antigravity)\]\s*/i, '').trim();
+}
+
+async function syncRenamedConversations(
+  projects?: SyncedProjectRecord[],
+  runtimeOverride?: { creds: AntigravityRuntimeCredentials; source: 'env' | 'hook' } | null,
+): Promise<void> {
+  if (renameSyncRunning) return;
+  renameSyncRunning = true;
+  try {
+    const enabledProjects =
+      projects ?? store.listProjects(true).filter((p) => p.autoSync && existsSync(p.rootPath));
+    const activeRuntime =
+      runtimeOverride !== undefined ? runtimeOverride : getActiveAntigravityRuntime();
+
+    for (const project of enabledProjects) {
+      const synced = store.listSyncedConversations(project.id);
+      if (synced.length === 0) continue;
+
+      const codexMap = new Map<string, ConversationInfo>();
+      for (const c of getConversationsForProject(project.rootPath, 'codex')) {
+        codexMap.set(c.id, c);
+      }
+      const agyMap = new Map<string, ConversationInfo>();
+      for (const c of getConversationsForProject(project.rootPath, 'antigravity')) {
+        agyMap.set(c.id, c);
+      }
+
+      for (const rec of synced) {
+        let codexId = '';
+        let agyId = '';
+        if (rec.sourceAgent === 'codex' && rec.targetAgent === 'antigravity') {
+          codexId = rec.sourceSessionId;
+          agyId = rec.targetConversationId;
+        } else if (rec.sourceAgent === 'antigravity' && rec.targetAgent === 'codex') {
+          agyId = rec.sourceSessionId;
+          codexId = rec.targetConversationId;
+        } else {
+          continue;
+        }
+
+        const codexConv = codexMap.get(codexId);
+        const agyConv = agyMap.get(agyId);
+        if (!codexConv || !agyConv) continue;
+
+        const lastBase = stripAgentPrefix(rec.title).slice(0, 60);
+        const codexBase = stripAgentPrefix(codexConv.title).slice(0, 60);
+        const agyBase = stripAgentPrefix(agyConv.title).slice(0, 60);
+        if (!codexBase || !agyBase) continue;
+        if (codexBase === lastBase && agyBase === lastBase) continue;
+
+        const codexChanged = codexBase !== lastBase;
+        const agyChanged = agyBase !== lastBase;
+
+        if (codexChanged && (!agyChanged || codexConv.updatedAt >= agyConv.updatedAt)) {
+          if (!activeRuntime) continue;
+          const nextAgyTitle = rec.sourceAgent === 'codex' ? `[Codex] ${codexBase}` : codexBase;
+          const nextRecordTitle =
+            rec.sourceAgent === 'codex' ? `[Codex] ${codexBase}` : `[Antigravity] ${codexBase}`;
+          const ok = await updateAntigravityConversationTitle(
+            agyId,
+            nextAgyTitle,
+            activeRuntime.creds,
+          );
+          if (ok) {
+            store.recordSyncedConversation({
+              projectId: rec.projectId,
+              sourceAgent: rec.sourceAgent,
+              sourceSessionId: rec.sourceSessionId,
+              targetAgent: rec.targetAgent,
+              targetConversationId: rec.targetConversationId,
+              title: nextRecordTitle,
+            });
+            store.logActivity(
+              project.id,
+              'system',
+              'renamed_to_antigravity',
+              `已将 Codex 窗口重命名同步到 Antigravity：「${nextAgyTitle.slice(0, 40)}」`,
+            );
+          }
+        } else if (agyChanged) {
+          const nextCodexTitle =
+            rec.sourceAgent === 'antigravity' ? `[Antigravity] ${agyBase}` : agyBase;
+          const nextRecordTitle =
+            rec.sourceAgent === 'codex' ? `[Codex] ${agyBase}` : `[Antigravity] ${agyBase}`;
+          try {
+            await renameCodexThread({ threadId: codexId, title: nextCodexTitle });
+            store.recordSyncedConversation({
+              projectId: rec.projectId,
+              sourceAgent: rec.sourceAgent,
+              sourceSessionId: rec.sourceSessionId,
+              targetAgent: rec.targetAgent,
+              targetConversationId: rec.targetConversationId,
+              title: nextRecordTitle,
+            });
+            store.logActivity(
+              project.id,
+              'system',
+              'renamed_to_codex',
+              `已将 Antigravity 窗口重命名同步到 Codex：「${nextCodexTitle.slice(0, 40)}」`,
+            );
+          } catch (err) {
+            console.error(
+              '[rename-sync] Antigravity -> Codex failed:',
+              err instanceof Error ? err.message : err,
+            );
+          }
+        }
+      }
+    }
+  } finally {
+    renameSyncRunning = false;
+  }
+}
+
+function scheduleRenameSync(): void {
+  if (renameDebounceTimer) clearTimeout(renameDebounceTimer);
+  renameDebounceTimer = setTimeout(() => {
+    renameDebounceTimer = null;
+    void syncRenamedConversations();
+  }, 500);
+}
+
+function isKnownSyncedAgyConversation(conversationId: string): boolean {
+  const enabledProjects = store.listProjects(true).filter((p) => p.autoSync);
+  for (const project of enabledProjects) {
+    for (const rec of store.listSyncedConversations(project.id)) {
+      if (
+        (rec.targetAgent === 'antigravity' && rec.targetConversationId === conversationId) ||
+        (rec.sourceAgent === 'antigravity' && rec.sourceSessionId === conversationId)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function startRenameWatchers(): void {
+  const codexHome = getCodexHome();
+  if (existsSync(codexHome)) {
+    try {
+      watch(codexHome, (_eventType, filename) => {
+        if (filename === 'session_index.jsonl') {
+          scheduleRenameSync();
+        }
+      });
+    } catch {
+      // ignore watcher setup error
+    }
+  }
+
+  const agyAnnotationsDir = join(getAntigravityHome(), 'annotations');
+  if (existsSync(agyAnnotationsDir)) {
+    try {
+      watch(agyAnnotationsDir, (_eventType, filename) => {
+        if (!filename || !filename.endsWith('.pbtxt')) return;
+        const convId = filename.slice(0, -6);
+        if (isKnownSyncedAgyConversation(convId)) {
+          scheduleRenameSync();
+        }
+      });
+    } catch {
+      // ignore watcher setup error
+    }
   }
 }
 
@@ -999,6 +1177,7 @@ server.listen(PORT, HOST, () => {
   }
   // Initialize baseline immediately so pre-existing windows are never retroactively pushed
   void runNewWindowPollerTick();
+  startRenameWatchers();
   setInterval(() => {
     void runNewWindowPollerTick();
   }, POLL_INTERVAL_MS);

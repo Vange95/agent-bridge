@@ -191,3 +191,119 @@ export function queueMessageToCodexThread(options: {
     { encoding: 'utf8', timeout: timeoutMs },
   );
 }
+
+/**
+ * Updates the display title of an existing Codex thread via `codex app-server --stdio`
+ * without starting a turn (0 tokens).
+ */
+export async function renameCodexThread(options: {
+  threadId: string;
+  title: string;
+  timeoutMs?: number;
+}): Promise<void> {
+  const { threadId, title, timeoutMs = 15000 } = options;
+
+  return new Promise((resolve, reject) => {
+    const proc = spawn('codex', ['app-server', '--stdio'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const pending = new Map<
+      number,
+      { res: (v: unknown) => void; rej: (e: Error) => void }
+    >();
+    let nextId = 1;
+    let stderrBuf = '';
+    let settled = false;
+
+    const cleanup = () => {
+      try {
+        proc.kill();
+      } catch {
+        // ignore
+      }
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    proc.stderr.on('data', (chunk) => {
+      stderrBuf += chunk.toString();
+    });
+
+    const rl = createInterface({ input: proc.stdout });
+    rl.on('line', (line) => {
+      if (!line.trim()) return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (typeof msg.id === 'number' && pending.has(msg.id)) {
+        const entry = pending.get(msg.id)!;
+        pending.delete(msg.id);
+        if (msg.error) {
+          entry.rej(new Error(`Codex RPC error: ${JSON.stringify(msg.error)}`));
+        } else {
+          entry.res(msg.result);
+        }
+      }
+    });
+
+    const call = (method: string, params: Record<string, unknown>) =>
+      new Promise<Record<string, unknown>>((res, rej) => {
+        const id = nextId++;
+        pending.set(id, {
+          res: (v) => res((v || {}) as Record<string, unknown>),
+          rej,
+        });
+        proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      });
+
+    const notify = (method: string, params: Record<string, unknown>) => {
+      proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+    };
+
+    proc.on('error', (err) => fail(err));
+    proc.on('exit', (code) => {
+      if (!settled) {
+        fail(
+          new Error(
+            `codex app-server exited prematurely (code=${code}): ${stderrBuf.slice(0, 300)}`,
+          ),
+        );
+      }
+    });
+
+    const timer = setTimeout(() => {
+      fail(new Error(`重命名 Codex 窗口超时 (${timeoutMs}ms)`));
+    }, timeoutMs);
+
+    (async () => {
+      try {
+        await call('initialize', {
+          clientInfo: { name: 'vscode', title: 'Visual Studio Code', version: '1.0.0' },
+          capabilities: null,
+        });
+        notify('initialized', {});
+        await call('thread/name/set', { threadId, name: title });
+
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          cleanup();
+          resolve();
+        }
+      } catch (err) {
+        clearTimeout(timer);
+        fail(err instanceof Error ? err : new Error(String(err)));
+      }
+    })();
+  });
+}

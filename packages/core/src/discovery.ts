@@ -52,6 +52,20 @@ function toIsoTime(raw: unknown): string {
   return new Date(0).toISOString();
 }
 
+function readAntigravityAnnotationTitle(agyHome: string, conversationId: string): string | null {
+  const annPath = join(agyHome, 'annotations', `${conversationId}.pbtxt`);
+  if (!existsSync(annPath)) return null;
+  try {
+    const raw = readFileSync(annPath, 'utf8');
+    const match = raw.match(/title:"((?:[^"\\]|\\.)*)"/);
+    if (!match) return null;
+    const unescaped = match[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+    return unescaped || null;
+  } catch {
+    return null;
+  }
+}
+
 export function discoverAntigravityConversations(): ConversationInfo[] {
   const agyHome = getAntigravityHome();
   const dbPath = join(agyHome, 'conversation_summaries.db');
@@ -97,13 +111,17 @@ export function discoverAntigravityConversations(): ConversationInfo[] {
         'transcript.jsonl',
       );
 
+      const annotationTitle = readAntigravityAnnotationTitle(agyHome, row.conversation_id);
       for (const uri of uris) {
         const projectPath = normalizeProjectPath(uri);
         if (!projectPath) continue;
         results.push({
           id: row.conversation_id,
           agent: 'antigravity',
-          title: cleanTitle(row.title, `Antigravity 会话 ${row.conversation_id.slice(0, 8)}`),
+          title: cleanTitle(
+            annotationTitle || row.title,
+            `Antigravity 会话 ${row.conversation_id.slice(0, 8)}`,
+          ),
           projectPath,
           updatedAt: toIsoTime(row.last_modified_time),
           sourcePath: transcriptPath,
