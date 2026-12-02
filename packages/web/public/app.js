@@ -1787,3 +1787,20 @@ initTheme();
 initSidebarResizer();
 initHoverTooltips();
 loadAll().catch((err) => showToast(err.message));
+
+let lastFocusRefreshAt = 0;
+function refreshOnFocus() {
+  if (document.hidden) return;
+  if (document.querySelector('.modal-backdrop:not(.hidden)')) return;
+  const activeTag = document.activeElement?.tagName;
+  if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
+  const now = Date.now();
+  if (now - lastFocusRefreshAt < 10_000) return;
+  lastFocusRefreshAt = now;
+  void loadAll().catch(() => {});
+}
+
+window.addEventListener('focus', refreshOnFocus);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshOnFocus();
+});

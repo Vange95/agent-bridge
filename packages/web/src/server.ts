@@ -59,8 +59,8 @@ const HOST = process.env.HOST || '127.0.0.1';
 
 const store = new WorkspaceStore();
 
-const POLL_INTERVAL_MS = 30_000;
-const NEW_WINDOW_DEBOUNCE_MS = 15_000;
+const POLL_INTERVAL_MS = 8_000;
+const NEW_WINDOW_DEBOUNCE_MS = 3_000;
 
 interface ProjectPollerBaseline {
   initialCodexIds: Set<string>;
