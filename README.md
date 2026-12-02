@@ -61,8 +61,17 @@
 - **状态筛选芯片**：支持按 `全部`、`已同步`、`Antigravity`、`Codex` 快速过滤。
 
 ### 2. 双向实时接力与原生窗口同步
-- **一键同步到目标 Agent**：
-  - **Codex → Antigravity**：可将选中的 Codex 会话（或全部未同步会话）推送到 Antigravity；若 Antigravity 实时通道未激活，会自动写入持久化待推送队列，待 Antigravity 下次对话或触发 Hook 时自动投递。
+- **开关即刻双向一对一同步**：
+  - 打开项目同步开关后，自动开启 `autoSync` 并将两边尚未同步的窗口（**Codex → Antigravity** 与 **Antigravity → Codex**）逐一对应创建好，无需额外确认弹窗；
+  - 后续任意一侧新建窗口时，后台轮询（`8s` 周期 + `3s` 防抖）会自动在另一侧生成对应的待机窗口。
+- **Antigravity Sidecar 守护进程（跨重启自动保活）**：
+  - 通过 `~/.gemini/config/sidecars/agent-bridge-runtime/sidecar.json` 注册后台 Sidecar（`agy-sidecar.js`），由 Antigravity 生命周期托管；
+  - 无论 Antigravity 还是 Agent Bridge 重启，Sidecar 每 5 秒自动检测并上报最新连接凭证、自动排空待推送队列。
+- **窗口重命名双向实时同步（零 Token）**：
+  - 通过 `fs.watch` 实时监听 `~/.codex/session_index.jsonl` 与 `~/.gemini/antigravity/annotations/*.pbtxt`（辅以 `8s` 轮询兜底），任意一侧重命名已同步窗口后，约 1 秒内自动同步到另一侧；
+  - 同步改名时自动保留 `[Codex]` / `[Antigravity]` 来源前缀，且仅调用元数据接口（`UpdateConversation` / `thread/name/set`），不消耗任何 Token，并通过记录对比防止循环触发。
+- **Codex → Antigravity / Antigravity → Codex 原生创建**：
+  - **Codex → Antigravity**：推送到 Antigravity 左侧生成 `[Codex] ...` 窗口，询问“是否开始同步信息？”，回复“开始同步”后再按需拉取上下文；
   - **Antigravity → Codex**：通过 `codex app-server --stdio` 创建真实可见的 Codex Desktop 待机窗口（或向已有线程追加消息），保留真实标题与上下文。
 - **游标增量同步与噪音过滤**：
   - 按会话游标增量拉取上次同步后的新增对话，避免重复注入上下文；
@@ -96,7 +105,7 @@
 
 ### 6. Web 控制台 + macOS 原生菜单栏应用
 - **本地 Web 控制台**（`http://127.0.0.1:3847`）：
-  - 支持可拖拽调整侧边栏宽度（双击恢复默认）、自适应布局；
+  - 支持可拖拽调整侧边栏宽度（双击恢复默认）、自适应布局，切回窗口或标签页时自动静默刷新同步状态；
   - 项目详情页包含 5 个标签页：`对话时间线`、`项目 Skills`、`共享记忆`、`交接消息`、`活动记录`。
 - **macOS 原生应用（`Agent Bridge.app`）**：
   - 基于 Swift（`NSWindow` + `WKWebView` + `NSStatusItem`）打包，后台自动托管 Web 服务，顶部菜单栏常驻，支持一键打开控制台或重启服务。
@@ -109,7 +118,7 @@
 .
 ├── packages/
 │   ├── core/          # @shared-agent/core：项目发现、JSONL 解析与脱敏、SQLite 存储、同步引擎、MCP/Skill 同步
-│   ├── mcp-server/    # @shared-agent/mcp-server：5 工具 Stdio MCP Server 与 Antigravity 生命周期 Hook
+│   ├── mcp-server/    # @shared-agent/mcp-server：5 工具 Stdio MCP Server、生命周期 Hook 与 Antigravity Sidecar 守护进程
 │   └── web/           # @shared-agent/web：本地 HTTP API 服务与浏览器端控制台 UI
 ├── macos/             # macOS 原生菜单栏 + WKWebView 宿主源码（Swift）、图标与 Info.plist
 ├── scripts/           # macOS .app / .dmg 打包脚本（build-macos-app.sh）
@@ -163,11 +172,11 @@ npm run build:dmg
 
 ## 日常使用流程
 
-1. **开启项目同步**：打开控制台，在左侧项目列表中找到需要互通的项目（支持用名称、路径或对话标题搜索），开启 **“跨 Agent 同步”**，按需选择默认对话粒度（**完整原文** / **精简摘要**）和 **“自动同步”**。
-2. **接入桥梁 MCP**：在控制台右上角 **“MCP 接入与同步”** 中一键写入 Antigravity 与 Codex 的桥梁 MCP 配置，并按需同步两边缺失的业务 MCP 与 Skills。
+1. **接入桥梁 MCP 与 Sidecar**：在控制台右上角 **“MCP 接入与同步”** 中一键写入 Antigravity 与 Codex 的桥梁 MCP 配置（会自动同步生成 Hook 与 Sidecar 配置），并在 Antigravity 自动化面板（Automations Dashboard）中开启一次 **`Agent Bridge Runtime Sync`** Sidecar 以保持跨重启自动推送。
+2. **开启项目同步**：打开控制台，在左侧项目列表中找到需要互通的项目（支持用名称、路径、对话标题多关键词搜索），拨开同步开关即自动开启 **`autoSync`** 并将两边未同步窗口一对一建好；也可在详情页调整默认对话粒度（**完整原文** / **精简摘要**）。
 3. **跨 Agent 无缝接力**：
    - 在已开启同步的项目里工作时，切换到另一个 Agent 后可自动或手动调用 `sync_context` 拉取共享记忆、未读交接、Git 状态与对方增量对话；
-   - 阶段性任务结束时，调用 `update_memory` / `send_handoff` 沉淀上下文，或直接在控制台勾选指定聊天框一键同步到目标 Agent。
+   - 任意一侧新开窗口或重命名窗口均会自动同步到另一侧；阶段性任务结束时，调用 `update_memory` / `send_handoff` 沉淀上下文。
 
 ---
 
