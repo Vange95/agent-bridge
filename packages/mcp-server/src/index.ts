@@ -78,7 +78,7 @@ server.tool(
 // 2. sync_context
 server.tool(
   'sync_context',
-  '接手或继续项目工作时调用：一键拉取共享记忆（project/decisions/tasks）、未读交接消息、Git 未提交改动、业务 MCP 差异提醒，以及另一个 Agent 的增量对话记录。',
+  '接手或继续项目工作时调用：一键拉取共享记忆（project/decisions/tasks）、未读交接消息、Git 未提交改动、业务 MCP 差异提醒，以及另一个 Agent 的增量对话记录。注意：同一窗口内与用户连续多轮对话时无需重复调用，仅在首次接手、用户切换自另一端 Agent 或主动要求同步时调用。',
   {
     project: z
       .string()

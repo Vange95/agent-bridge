@@ -193,6 +193,33 @@ export function buildSyncContextPacket(
     )
     .map((item) => item.name);
 
+  const hadPriorSync = Boolean(project.lastSyncedAt);
+  if (
+    incremental &&
+    !options?.sessionId &&
+    hadPriorSync &&
+    peerNewTurnsCount === 0 &&
+    unreadMessages.length === 0
+  ) {
+    return {
+      project,
+      readerAgent,
+      peerAgent,
+      mode,
+      incremental,
+      memory,
+      unreadMessages,
+      recentMessages,
+      gitStatus,
+      peerLatestSession: targetSession,
+      peerConversationDigest,
+      peerNewTurnsCount: 0,
+      peerTotalTurnsCount,
+      missingBusinessMcps,
+      markdownBrief: `[Agent Bridge] 自上次同步以来，${peerAgent} 在本项目下无新增对话或未读交接消息，无需重复拉取，直接继续当前对话即可。`,
+    };
+  }
+
   store.touchLastSynced(project.id);
   store.logActivity(
     project.id,

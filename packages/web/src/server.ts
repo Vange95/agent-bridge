@@ -1175,6 +1175,20 @@ server.listen(PORT, HOST, () => {
   } catch {
     // non-fatal
   }
+  // Refresh AGENTS.md / GEMINI.md block for existing enabled projects so rule updates take effect
+  try {
+    for (const p of store.listProjects(true)) {
+      if (existsSync(p.rootPath)) {
+        try {
+          store.ensureProjectSharedFiles(p.rootPath, p.name);
+        } catch {
+          // ignore individual project write failure
+        }
+      }
+    }
+  } catch {
+    // non-fatal
+  }
   // Initialize baseline immediately so pre-existing windows are never retroactively pushed
   void runNewWindowPollerTick();
   startRenameWatchers();
