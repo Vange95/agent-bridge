@@ -21,6 +21,7 @@ import {
   getGlobalSkillsStatus,
   getMcpIntegrationStatus,
   isAntigravityRuntimeHookConfigured,
+  isAntigravitySidecarConfigured,
   linkProjectSkillToShared,
   parseConversationFile,
   pushCodexSessionToAntigravity,
@@ -34,6 +35,7 @@ import {
   unlinkGlobalSkill,
   upsertAntigravityMcpServer,
   upsertAntigravityRuntimeHook,
+  upsertAntigravitySidecar,
   upsertCodexMcpServer,
   WorkspaceStore,
   writeHandoffSnapshot,
@@ -50,6 +52,7 @@ const __dirname = dirname(__filename);
 const PUBLIC_DIR = resolve(__dirname, '..', 'public');
 const MCP_SERVER_ENTRY = resolve(__dirname, '..', '..', 'mcp-server', 'dist', 'index.js');
 const AGY_HOOK_ENTRY = resolve(__dirname, '..', '..', 'mcp-server', 'dist', 'agy-hook.js');
+const AGY_SIDECAR_ENTRY = resolve(__dirname, '..', '..', 'mcp-server', 'dist', 'agy-sidecar.js');
 
 const PORT = Number(process.env.PORT || 3847);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -358,6 +361,7 @@ async function handleApi(
         connected,
         source: connected && active ? active.source : 'none',
         hookConfigured: isAntigravityRuntimeHookConfigured(),
+        sidecarConfigured: isAntigravitySidecarConfigured(),
         pendingCount: pendingItems.length,
       });
     }
@@ -537,6 +541,13 @@ async function handleApi(
             upsertAntigravityRuntimeHook(AGY_HOOK_ENTRY);
           } catch {
             // ignore hook setup failure
+          }
+        }
+        if (existsSync(AGY_SIDECAR_ENTRY)) {
+          try {
+            upsertAntigravitySidecar(AGY_SIDECAR_ENTRY);
+          } catch {
+            // ignore sidecar setup failure
           }
         }
         for (const sess of targets) {
@@ -862,6 +873,13 @@ async function handleApi(
             // non-fatal
           }
         }
+        if (agent === 'antigravity' && existsSync(AGY_SIDECAR_ENTRY)) {
+          try {
+            upsertAntigravitySidecar(AGY_SIDECAR_ENTRY);
+          } catch {
+            // non-fatal
+          }
+        }
         return sendJson(res, 200, { action, agent, ...result });
       } else {
         const result =
@@ -972,6 +990,9 @@ server.listen(PORT, HOST, () => {
     const mcpStatus = getMcpIntegrationStatus();
     if (mcpStatus.antigravity.bridgeConfigured && existsSync(AGY_HOOK_ENTRY)) {
       upsertAntigravityRuntimeHook(AGY_HOOK_ENTRY);
+    }
+    if (mcpStatus.antigravity.bridgeConfigured && existsSync(AGY_SIDECAR_ENTRY)) {
+      upsertAntigravitySidecar(AGY_SIDECAR_ENTRY);
     }
   } catch {
     // non-fatal

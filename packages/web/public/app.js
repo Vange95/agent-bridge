@@ -145,11 +145,13 @@ function renderBridgePills() {
     } else if (rt.pendingCount > 0) {
       agyPillClass = 'warn';
       agyPillText = `Antigravity 待推送 (${rt.pendingCount})`;
-      agyPillTitle = '已有待推送队列；在 Antigravity 任意对话中发送一条消息或新开对话即可自动连接并推送';
+      agyPillTitle =
+        '已有待推送队列；请在 Antigravity Automations 中启用「Agent Bridge Runtime Sync」Sidecar，启用后将自动连接并推送';
     } else {
       agyPillClass = 'ok';
       agyPillText = 'Antigravity 已接入';
-      agyPillTitle = 'MCP 与自动连接 Hook 已配置；在 Antigravity 活跃一次即自动激活实时推送通道';
+      agyPillTitle =
+        'MCP 与 Sidecar 配置已就绪；请在 Antigravity Automations 中启用「Agent Bridge Runtime Sync」以保持跨重启自动推送';
     }
   }
   container.innerHTML = `
@@ -352,22 +354,69 @@ function renderProjectList() {
       const name = e.target.getAttribute('data-name');
       const enabled = e.target.checked;
       const proj = state.projects.find((item) => item.rootPath === rootPath);
-      const codexConvs = proj?.agents.codex.conversations || [];
-      const syncedSet = new Set(proj?.syncedCodexIds || []);
-      const pendingCount = codexConvs.filter((c) => !syncedSet.has(c.id)).length;
 
-      if (enabled && pendingCount > 0) {
-        // Ask user whether to sync all threads, only latest, or project-only
-        openSyncChoiceModal(proj, pendingCount);
+      if (!enabled) {
+        try {
+          await api('/api/projects/sync', {
+            method: 'POST',
+            body: JSON.stringify({ rootPath, name, enabled: false }),
+          });
+          showToast(`已关闭「${name}」同步`);
+          await loadAll();
+        } catch (err) {
+          showToast(err.message);
+          await loadAll();
+        }
         return;
       }
+
+      const codexConvs = proj?.agents.codex.conversations || [];
+      const syncedCodexSet = new Set(proj?.syncedCodexIds || []);
+      const pendingCodexCount = codexConvs.filter(
+        (c) => !syncedCodexSet.has(c.id) && !(c.title || '').trim().startsWith('[Antigravity]'),
+      ).length;
+
+      const agyConvs = proj?.agents.antigravity.conversations || [];
+      const syncedAgySet = new Set(proj?.syncedAgyIds || []);
+      const pendingAgyCount = agyConvs.filter(
+        (c) => !syncedAgySet.has(c.id) && !(c.title || '').trim().startsWith('[Codex]'),
+      ).length;
 
       try {
         await api('/api/projects/sync', {
           method: 'POST',
-          body: JSON.stringify({ rootPath, name, enabled }),
+          body: JSON.stringify({ rootPath, name, enabled: true, autoSync: true }),
         });
-        showToast(enabled ? `已开启「${name}」同步` : `已关闭「${name}」同步`);
+
+        const parts = [];
+        if (pendingCodexCount > 0) {
+          showToast(`正在同步「${name}」的 ${pendingCodexCount} 个 Codex 窗口到 Antigravity...`);
+          const resAgy = await api('/api/sync-to-antigravity', {
+            method: 'POST',
+            body: JSON.stringify({ rootPath, syncAll: true }),
+          });
+          if (resAgy.queued) {
+            parts.push(`Codex→AGY 已入队 ${resAgy.queuedCount} 个`);
+          } else if (resAgy.createdCount > 0) {
+            parts.push(`Codex→AGY 已同步 ${resAgy.createdCount} 个`);
+          }
+        }
+        if (pendingAgyCount > 0) {
+          showToast(`正在同步「${name}」的 ${pendingAgyCount} 个 Antigravity 窗口到 Codex...`);
+          const resCodex = await api('/api/sync-to-codex', {
+            method: 'POST',
+            body: JSON.stringify({ rootPath, syncAll: true }),
+          });
+          if (resCodex.createdCount > 0) {
+            parts.push(`AGY→Codex 已同步 ${resCodex.createdCount} 个`);
+          }
+        }
+
+        showToast(
+          parts.length > 0
+            ? `已开启「${name}」自动同步（${parts.join('，')}）`
+            : `已开启「${name}」自动同步`,
+        );
         await loadAll();
       } catch (err) {
         showToast(err.message);

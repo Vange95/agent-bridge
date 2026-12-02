@@ -461,3 +461,43 @@ export function removeAntigravityRuntimeHook(): {
     return { configPath: filePath, backupPath: null, removed: false };
   }
 }
+
+const BRIDGE_SIDECAR_ID = 'agent-bridge-runtime';
+
+export function getAntigravitySidecarConfigPath(): string {
+  return join(homedir(), '.gemini', 'config', 'sidecars', BRIDGE_SIDECAR_ID, 'sidecar.json');
+}
+
+export function isAntigravitySidecarConfigured(): boolean {
+  return existsSync(getAntigravitySidecarConfigPath());
+}
+
+export function upsertAntigravitySidecar(sidecarScriptPath: string): {
+  configPath: string;
+  updated: boolean;
+} {
+  const filePath = getAntigravitySidecarConfigPath();
+  mkdirSync(dirname(filePath), { recursive: true });
+  const desired = {
+    command: process.execPath,
+    args: ['--no-warnings', sidecarScriptPath],
+    restart_policy: 'always',
+    display_name: 'Agent Bridge Runtime Sync',
+    description:
+      'Keeps Agent Bridge connected to Antigravity so Codex chats automatically sync into Antigravity windows across restarts.',
+  };
+
+  if (existsSync(filePath)) {
+    try {
+      const current = JSON.parse(readFileSync(filePath, 'utf8'));
+      if (JSON.stringify(current) === JSON.stringify(desired)) {
+        return { configPath: filePath, updated: false };
+      }
+    } catch {
+      // overwrite malformed json
+    }
+  }
+
+  writeFileSync(filePath, `${JSON.stringify(desired, null, 2)}\n`, 'utf8');
+  return { configPath: filePath, updated: true };
+}
