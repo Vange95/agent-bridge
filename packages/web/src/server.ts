@@ -125,7 +125,7 @@ async function pushAgySessionToCodex(
   if (originCodexId) {
     const handshakeMsg =
       `[Agent Bridge 回流] Antigravity 对话「${sess.title}」(session_id: ${sess.id}，项目: ${project.rootPath}) 已有最新进展。\n` +
-      `请先不要调用工具，只用一句话问我：“检测到 Antigravity 有新进展，是否开始同步？” 等我回复“开始同步”后，再调用 MCP 工具 read_peer_conversations(project="${project.rootPath}", session_id="${sess.id}", mode="${effectiveMode}") 和 sync_context(project="${project.rootPath}") 拉取最新记录继续工作。`;
+      `请先不要调用工具，只用一句话问我：“检测到 Antigravity 有新进展，是否开始同步？” 等我回复“开始同步”后，再调用 MCP 工具 read_peer_conversations(project="${project.rootPath}", session_id="${sess.id}", mode="${effectiveMode}") 和 sync_context(project="${project.rootPath}", session_id="${sess.id}") 拉取最新记录继续工作。`;
 
     queueMessageToCodexThread({
       threadId: originCodexId,
@@ -144,7 +144,7 @@ async function pushAgySessionToCodex(
   const standbyPrompt =
     `[Agent Bridge 绑定] 项目「${project.name}」(${project.rootPath}) | Antigravity 会话：${sess.title} (session_id: ${sess.id}，默认粒度: ${effectiveMode})。\n` +
     `不要调用任何工具，也不要读取任何文件。只回复这一句话：“当前窗口已关联 Antigravity 对话「${sess.title.slice(0, 36)}」，是否开始同步信息？回复「开始同步」后我将拉取上下文并继续工作。”\n` +
-    `等我后续回复“开始同步”或类似确认时，你再调用 MCP 工具 read_peer_conversations(project="${project.rootPath}", session_id="${sess.id}", mode="${effectiveMode}") 和 sync_context(project="${project.rootPath}") 正式拉取记录并继续。`;
+    `等我后续回复“开始同步”或类似确认时，你再调用 MCP 工具 read_peer_conversations(project="${project.rootPath}", session_id="${sess.id}", mode="${effectiveMode}") 和 sync_context(project="${project.rootPath}", session_id="${sess.id}") 正式拉取记录并继续。`;
 
   const created = await createCodexStandbyThread({
     cwd: project.rootPath,

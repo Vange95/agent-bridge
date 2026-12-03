@@ -97,15 +97,32 @@ server.tool(
       .enum(['antigravity', 'codex'])
       .optional()
       .describe('当前调用方 Agent（通常自动识别，无需手动指定）。'),
+    session_id: z
+      .string()
+      .optional()
+      .describe('指定要同步的对端单个窗口 session_id（强烈建议传入，避免串读同项目其他窗口）。'),
   },
-  async ({ project: projectRef, mode, incremental, agent }) => {
+  async ({ project: projectRef, mode, incremental, agent, session_id }) => {
     const resolved = requireEnabledProject(projectRef);
     if ('error' in resolved) return textResult(resolved.error!, true);
 
     const readerAgent = resolveCurrentAgent(agent);
+    let effectiveSessionId = session_id?.trim() || undefined;
+    if (!effectiveSessionId) {
+      const selfId =
+        readerAgent === 'antigravity'
+          ? process.env.ANTIGRAVITY_CONVERSATION_ID
+          : process.env.CODEX_THREAD_ID;
+      if (selfId) {
+        effectiveSessionId =
+          store.findPairedPeerSession(resolved.project.id, readerAgent, selfId) || undefined;
+      }
+    }
+
     const packet = buildSyncContextPacket(store, resolved.project, readerAgent, {
       mode,
       incremental,
+      sessionId: effectiveSessionId,
       markRead: true,
       advanceCursor: true,
     });

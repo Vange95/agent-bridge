@@ -44,7 +44,8 @@ const AGENTS_MD_BLOCK = `${AGENTS_MD_BEGIN}
 2. **仅在以下情况才调用 \`sync_context\`**（传入当前项目路径）：
    - 本窗口首次接手该项目且尚未同步过；
    - 用户明确表示刚在另一端 Agent 做过操作，或主动要求“同步一下 / 看另一边进展”；
-   - 较长时间中断后重新回到本窗口开启新阶段任务。
+   - 较长时间中断后重新回到本窗口开启新阶段任务；
+   - 若当前窗口已绑定了特定对端 \`session_id\`，调用 \`sync_context\` / \`read_peer_conversations\` 时**必须传入该 \`session_id\`**，只同步一对一窗口，切勿混入同项目其他窗口内容。
 3. **同步到新信息时必须先告知用户**：如果 \`sync_context\` 拉取到了另一端 Agent 的新增对话或交接进展，**正式回答的第一句话必须先明确告诉用户**（例如：“我已先同步了来自另一端 Agent 的最新信息，下面基于最新进度为你继续：”），然后再继续回答用户的问题。
 4. **关键决策与进度变更时**：调用 \`update_memory\` 更新 \`project\`、\`decisions\` 或 \`tasks\`。
 5. **完成阶段性工作 / 需要交接时**：调用 \`send_handoff\` 留下一条简明交接记录（做了什么、改了哪些文件、下一步建议），方便用户切到另一个 Agent 时直接接上。
@@ -650,6 +651,34 @@ export class WorkspaceStore {
       )
       .get(projectId, antigravityConversationId) as { target_conversation_id?: string } | undefined;
     return rev?.target_conversation_id || null;
+  }
+
+  /**
+   * Resolves the 1-to-1 paired peer session ID for a given reader session ID
+   * from `synced_conversations`, regardless of which side initiated the sync.
+   */
+  findPairedPeerSession(
+    projectId: string,
+    readerAgent: AgentKind,
+    readerSessionId: string,
+  ): string | null {
+    const asSource = this.db
+      .prepare(
+        `SELECT target_conversation_id FROM synced_conversations
+         WHERE project_id = ? AND source_agent = ? AND source_session_id = ?
+         LIMIT 1`,
+      )
+      .get(projectId, readerAgent, readerSessionId) as { target_conversation_id?: string } | undefined;
+    if (asSource?.target_conversation_id) return asSource.target_conversation_id;
+
+    const asTarget = this.db
+      .prepare(
+        `SELECT source_session_id FROM synced_conversations
+         WHERE project_id = ? AND target_agent = ? AND target_conversation_id = ?
+         LIMIT 1`,
+      )
+      .get(projectId, readerAgent, readerSessionId) as { source_session_id?: string } | undefined;
+    return asTarget?.source_session_id || null;
   }
 
   /**

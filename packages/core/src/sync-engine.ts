@@ -140,46 +140,39 @@ export function buildSyncContextPacket(
       peerTotalTurnsCount = turns.length;
       peerNewTurnsCount = 0;
       peerConversationDigest = `（自上次同步以来，${peerAgent} 在该项目下暂无新增对话轮次）`;
+    } else if (peerConversations.length === 1 && activeWindows.length === 1) {
+      // Safe single-window project: only 1 peer window exists
+      const item = activeWindows[0];
+      const digest = formatConversationDigest(item.turns, mode, {
+        afterIndex: item.afterIndex,
+        maxChars: 14000,
+      });
+      peerNewTurnsCount = digest.returnedTurns.length;
+      peerTotalTurnsCount = digest.totalTurns;
+      updatedWindowsSummary = `窗口「${item.session.title}」新增 ${digest.returnedTurns.length} 轮`;
+      peerConversationDigest =
+        `### 窗口：${item.session.title}（session_id: \`${item.session.id}\` · 新增 ${digest.returnedTurns.length} / 共 ${digest.totalTurns} 轮）\n${digest.formatted}`;
+      if (advanceCursor && digest.lastTurnIndex >= 0) {
+        store.saveSessionCursor(
+          project.id,
+          readerAgent,
+          peerAgent,
+          item.session.id,
+          digest.lastTurnIndex,
+        );
+      }
     } else if (activeWindows.length > 0) {
-      const MAX_DETAILED_WINDOWS = 3;
-      const detailed = activeWindows.slice(0, MAX_DETAILED_WINDOWS);
-      const overflow = activeWindows.slice(MAX_DETAILED_WINDOWS);
-      const perWindowMaxChars = detailed.length === 1 ? 14000 : Math.floor(14000 / detailed.length);
-
-      const blocks: string[] = [];
-      for (const item of detailed) {
-        const digest = formatConversationDigest(item.turns, mode, {
-          afterIndex: item.afterIndex,
-          maxChars: perWindowMaxChars,
-        });
-        peerNewTurnsCount += digest.returnedTurns.length;
-        peerTotalTurnsCount += digest.totalTurns;
-        blocks.push(
-          `### 窗口：${item.session.title}（session_id: \`${item.session.id}\` · 新增 ${digest.returnedTurns.length} / 共 ${digest.totalTurns} 轮）\n${digest.formatted}`,
-        );
-        if (advanceCursor && digest.lastTurnIndex >= 0) {
-          store.saveSessionCursor(
-            project.id,
-            readerAgent,
-            peerAgent,
-            item.session.id,
-            digest.lastTurnIndex,
-          );
-        }
-      }
-
-      if (overflow.length > 0) {
-        const overflowLines = overflow.map(
-          (w) =>
-            `- **${w.session.title}**（session_id: \`${w.session.id}\` · 新增 ${w.newCount} 轮 · 更新于 ${w.session.updatedAt.slice(0, 16).replace('T', ' ')}）`,
-        );
-        blocks.push(
-          `### 其余有新进展的窗口（可按需调用 \`read_peer_conversations\` 指定 \`session_id\` 查看）\n${overflowLines.join('\n')}`,
-        );
-      }
-
-      updatedWindowsSummary = `共 ${activeWindows.length} 个窗口有新进展`;
-      peerConversationDigest = blocks.join('\n\n');
+      // Multiple windows exist and no explicit session_id was provided:
+      // NEVER dump transcripts across unrelated windows or advance their cursors.
+      const windowLines = activeWindows.map(
+        (w) =>
+          `- **${w.session.title}**（\`session_id: "${w.session.id}"\` · 新增 ${w.newCount} / 共 ${w.turns.length} 轮 · 更新于 ${w.session.updatedAt.slice(0, 16).replace('T', ' ')}）`,
+      );
+      updatedWindowsSummary = `检测到 ${activeWindows.length} 个窗口有新进展（未指定 session_id，仅列出目录防串窗）`;
+      peerConversationDigest =
+        `⚠️ 本项目下有多个 ${peerAgent} 窗口，为避免串读其他窗口内容，本次未自动展开对话正文（也未推进游标）。\n` +
+        `请根据当前主题选择对应窗口，并传入 \`session_id\` 调用 \`sync_context\` 或 \`read_peer_conversations\`：\n\n` +
+        windowLines.join('\n');
     }
   }
 
@@ -193,10 +186,13 @@ export function buildSyncContextPacket(
     )
     .map((item) => item.name);
 
+  const hasMultiWindowDirectory =
+    !options?.sessionId && peerConversations.length > 1 && updatedWindowsSummary.length > 0;
   const hadPriorSync = Boolean(project.lastSyncedAt);
   if (
     incremental &&
     !options?.sessionId &&
+    !hasMultiWindowDirectory &&
     hadPriorSync &&
     peerNewTurnsCount === 0 &&
     unreadMessages.length === 0
